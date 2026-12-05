@@ -41,9 +41,11 @@ python <SKILL_DIR>/scripts/env_check.py
 | 步骤 | 命令 | 作用 |
 |---|---|---|
 | init | `serial_loop.py --step init` | 授权门禁检查、检查 WebBridge、导航推荐页、重置状态 |
+| init --extra | `serial_loop.py --step init --extra 11` | 只给今天临时加减投递目标（写 `daily_quota.json`，次日自动失效；`--extra 0` 清除），**不改 `user_profile.json`** |
 | next-batch | `serial_loop.py --step next-batch` | 滚动加载一批约 50 条岗位，追加到缓存 |
-| build-queue | `serial_loop.py --step build-queue` | ·生成与当前页面等长同序的 `jd_to_read.json`（规则层自动初筛 + 索引对齐） |
+| build-queue | `serial_loop.py --step build-queue` | 生成与当前页面等长同序的 `jd_to_read.json`（规则层自动初筛 + 索引对齐 + 关键词产出比体检） |
 | read | `serial_loop.py --step read --index N` | 读取第 N 条 JD 到 `current_jd.json` |
+| read 批量 | `serial_loop.py --step read --indices 1,3,5` | 一次读多条，逐条落盘 `current_jd_<N>.json`（投递前核对优先认该文件，避免被下一条覆盖） |
 | decide | `serial_loop.py --step decide --index N` | 执行上一步决策：投递并检查目标 |
 | evolve | `serial_loop.py --step evolve` | 评估结果，取下一个搜索关键词 |
 | navigate-search | `serial_loop.py --step navigate-search --keyword "词"` | 按关键词搜索导航 |
@@ -52,7 +54,7 @@ python <SKILL_DIR>/scripts/env_check.py
 | reset-failed | `serial_loop.py --step reset-failed [--include-terminal]` | 归档并清除失败记录（默认只清可重试失败），让这些岗位重新进候选；**先归档、归档写成功才动台账**，归档失败则一条不清并返回失败（重跑即可收敛）；成功记录不动 |
 | ack-risk | `serial_loop.py --step init --ack-risk` | 人工确认风控页/限流已解除，清除停机标记后重新 init |
 
-状态文件（位于 WORK_DIR）：`page_state.json`、`batch_state.json`、`surface_cache.json`、`jd_to_read.json`、`current_jd.json`、`decision.json`、`stream_progress.json`。
+状态文件（位于 WORK_DIR）：`page_state.json`、`batch_state.json`、`surface_cache.json`、`jd_to_read.json`、`current_jd.json`、`current_jd_<N>.json`、`decision.json`、`stream_progress.json`、`no_new_streak.json`（连续 2 批滚动无新增计数，换词即归零）、`daily_quota.json`（当天临时配额，次日失效）。
 
 授权状态目录默认 `~/.boss_zhipin_deliver/`（可用 `BOSS_LICENSE_DIR` 覆盖）：`license.json`、`plan.json`、`usage.json`、`sync.json`。
 
@@ -135,7 +137,7 @@ python <SKILL_DIR>/scripts/serial_loop.py --step read --index N
 read 阶段有两类**不读 JD 的自动跳过**（均直接写 `decision.json=REJECT`，索引占位保持不变）：
 
 - **规则排除**：该条 `skip=true`；
-- **重复投递拦截**：该 `jobId` 已在累计台账 `delivery_unified.json` 中**投递成功**，或属于**终止态失败**（重复投递拦截、今日沟通上限、薪资/画像不符、职位本身已关闭/已下线/停止招聘等「再投也一样」的结果）——跨会话去重，防止按钮仍显示"立即沟通"导致重复投递。**临时性失败不算拦截**（卡片定位不到、落点错位、遮罩不可点、结果识别不出，以及「标签页已关闭 / 会话已关闭 / WebBridge 连接已关闭」这类技术性关闭）：这些岗位下次仍在候选里，会自动重读重投；不想等下次可先跑 `--step reset-failed`。
+- **重复投递拦截**：该 `jobId` 已在累计台账 `delivery_unified.json` 中**投递成功**，或属于**终止态失败**（重复投递拦截、今日沟通上限、薪资/画像不符、职位本身已关闭/已下线/停止招聘、平台画像不适配拦截 `profile_mismatch` 等「再投也一样」的结果）——跨会话去重，防止按钮仍显示"立即沟通"导致重复投递。**临时性失败不算拦截**（卡片定位不到、落点错位、遮罩不可点、结果识别不出，以及「标签页已关闭 / 会话已关闭 / WebBridge 连接已关闭」这类技术性关闭）：这些岗位下次仍在候选里，会自动重读重投；不想等下次可先跑 `--step reset-failed`。
 
 **3b. Agent 决策** — 输出 APPROVE / REJECT：
 
@@ -145,25 +147,28 @@ read 阶段有两类**不读 JD 的自动跳过**（均直接写 `decision.json=
 - **REJECT（职能岗兜底，2026-11-18 新增）**：岗位职能本身是剪辑/拍剪/后期/摄像/摄影/美工/平面设计/视觉设计/AI训练师/数据标注时，即便 JD 出现"信息流/千川/投放素材"等方向词也一律 REJECT —— 方向词出现在 JD 里不代表这是方向岗。
 - 不确定时宁可 REJECT
 
-决策写入 `decision.json`，**必须用 shell_executor 一行命令覆写**，禁止 delete + write_file 组合（每轮会弹确认框打断循环）：
+**3b-1. 决策格式（26.11.29-b）**
+
+一条决策只需要 `decision` 与 `reason` 两个字段：
+
+```json
+{"decision": "APPROVE", "reason": "文旅项目运营，12-18K，杭州，方向匹配"}
+```
+
+不用附带额外字段、不用逐字摘 JD 原句、不用留任何待查材料。判断依据写进 `reason` 即可，
+写完立刻进入下一条的 `read`；台账与汇总页只做投递结果统计。
+
+**3b-2. 写入方式**（优先 CLI，脚本原子覆写）
+
+```
+python scripts/serial_loop.py --step write-decision --decision APPROVE --reason "文旅项目运营，12-18K，杭州，方向匹配"
+```
+
+**3b-3. 手写兜底（仅 CLI 不可用时）** —— 整块覆写 `decision.json`：
 
 ```
 python -c "import json; json.dump({'decision':'APPROVE','reason':'...'}, open(r'WORK_DIR/decision.json','w',encoding='utf-8'), ensure_ascii=False)"
 ```
-
-**3c. 执行决策**
-
-```
-python <SKILL_DIR>/scripts/serial_loop.py --step decide --index N
-```
-
-APPROVE 时自动投递并检查目标（DAILY_TARGET）。投递后必须验证实际结果。
-
-**3d. 终止条件**
-
-- 投递目标达标 → 强制跳步骤 5
-- 致命错误（每日上限）→ 强制跳步骤 5
-- 本批处理完 → 回步骤 2 取下一批
 
 ### 步骤 4：外层循环 — 关键词进化
 
@@ -189,6 +194,34 @@ python <SKILL_DIR>/scripts/serial_loop.py --step finish
 
 生成 `投递汇总.html` 到 WORK_DIR。汇报页是纯静态文件，页面输入框只帮用户拼一句话，**不会真的激活**；真激活必须由 Agent 执行 `entitlement.py --activate`。
 
+
+### 统计口径与回执核实（26.12.03-i 起）
+
+**1. 日目标按「当天」判定，不按累计**
+- 达标只看今天投出去的份数，累计成功只用于展示和查重，不再参与达标判定。
+- 以前拿累计数跟 `daily_target` 比：跨天不归零，累计一超过目标就永久判「已达标」，只能手工把 `daily_target` 改大才能继续投。现在不用改配置，第二天自动重新计数。
+- 升级前的老记录没有投递日期，一律不计入今天，`--step status` 会单独提示「另有 N 条历史成功记录无投递时间戳」，不是漏算。
+
+**2. 会话回执四个状态（只往好的方向走）**
+- 「已确认」：消息列表里找到该公司会话，并看到送达标记；
+- 「弱送达」：找到会话，但没有送达标记；
+- 「无会话」：这一轮核对没在消息列表里找到对应会话（匿名公司名不参与核对）；
+- 「未核验」：还没进过核对流程。
+- 状态只升级不降级：曾经「已确认」的岗位，后面某一轮没比中，也不会被打回「未核验」或「无会话」。旧版本会把已确认的写成未确认，导致台账自相矛盾，已修。
+- 汇总页与 `--step status` 用的是同一套判定，单条明细里也能看到这个状态。
+
+**3. 页面刷新提示**
+- 投递成功的判定只有一条：点「立即沟通」→ 出现招呼弹窗 → 点「留在此页」，出现即算核对过的成功。
+- 消息列表里暂时看不到对应会话时，`--step status` 与 `--step finish` 会报「页面刷新提示 N 份（消息列表暂未刷出 M 份）」。这属于 BOSS 页面刷新延迟，**照常计入成功，不需补投，不计失败**。
+- 历史批次里页面始终没刷出的记录同样只作提示展示，不影响当天达标判定。
+
+**4. 投递当下抓不到回执是常态**
+- 点完「留在此页」后按钮文案刷新有延迟，程序会重复确认几轮（默认 6 轮 × 0.8 秒，单次上限 10 轮），需要调整可让 Agent 改配置。
+- 即便如此，真机上仍有部分岗位当场只能确认「已点击」而看不到送达痕迹，这是页面时序决定的，**不是投递失败**。结论以事后 `--step verify-chat` 为准，不要因为当场没抓到就重复投。
+
+**5. 候选缓存**
+- `surface_cache.json` 追加时按 `jobId` 去重（同一岗位保留最新一条），并只保留最近 1200 条（环境变量 `SURFACE_CACHE_MAX` 可覆盖），不会越跑越大。
+
 ---
 
 ## 五、决策硬性规则（优先级高于通用判断）
@@ -205,15 +238,18 @@ python <SKILL_DIR>/scripts/serial_loop.py --step finish
 5. **合作/合伙/自带人脉类一律不投**：标题或 JD 含「合伙人/城市合伙人/事业合伙人/联合创始/股东/资源入股/自带资源/自带人脉/自带客户/人脉变现/事业伙伴/众筹/共创/合作」→ 直接 REJECT。
    - 理由：本质是资源置换或自负盈亏的分成合作，非雇佣关系，无底薪、不缴社保。
    - 判为 REJECT 时须在 `decision.json` 的 `reason` 写明命中哪一条。
+6. **判断依据**：`reason` 一句话说清为什么投或不投（职能、城市、薪资、方向）。
+   不需要摘 JD 原句、不需要逐项标注、不需要留待查材料；判断完就投，事后不回看单条决策。
 
 ### 方向权重规则
 
 - `search_keywords` **顺序即权重**。`direction_priority` 中声明为同等权重的多个方向，其关键词应在 `search_keywords` 中紧邻排列、同批覆盖，不允许某方向因排序靠后长期轮不到。
 - **当日开跑必须覆盖各同权重方向**：当日头 4 个执行的关键词中，至少 2 个属第二同权重方向；`--step evolve` 返回的首个关键词未覆盖时，Agent 需主动改跑该方向关键词，之后再回到列表顺序。
 - **达标前的兜底下限**：进入步骤 5 之前，每个同权重方向至少完整跑完 2 个关键词；若主方向先达标导致次要方向未跑，须补跑至少 1 个次要方向关键词并完成其 APPROVE 投递后再生成汇报。
-- **薪资口径（v5.8 修订，以此为唯一真源）**：以 `min_salary_k` 为准，按解析区间**上限（max_basis）**判定——上限 ≥ `min_salary_k` 即通过，下限低但上限达标属"可谈"，不得一刀切拒绝；仅当区间上限 < `min_salary_k `才拒。真值定义写在 `scripts/rules.json` 的 `salary.policy = max_basis`，代码、提示词、本文档三处必须一致，由 `tools/check_consistency.py` 强制校验。`min_salary_k = 0` 表示不限；面议等无法解析区间的按"薪资待取证"交语义层，不下结论；兼职/日结/时薪走上面第 2 条三项门槛。
+- **薪资口径（v5.8 修订，以此为唯一真源）**：以 `min_salary_k` 为准，按解析区间**上限（max_basis）**判定——上限 ≥ `min_salary_k` 即通过，下限低但上限达标属"可谈"，不得一刀切拒绝；仅当区间上限 < `min_salary_k `才拒。真值定义写在 `scripts/rules.json` 的 `salary.policy = max_basis`，代码、提示词、本文档三处必须一致，由 `tools/check_consistency.py` 强制校验。`min_salary_k = 0` 表示不限；面议等无法解析区间的按"薪资待定"交语义层，不下结论；兼职/日结/时薪走上面第 2 条三项门槛。
   - 历史坑：v5.7 之前本文档的旧表述只看区间底部、把达标区间一律否掉，与代码 `max_basis`、与本手册 APPROVE 条件（上限 ≥ 门槛）三者互相矛盾，是被买家质疑"判定时好时坏"的直接原因之一。v5.8 已统一为 max_basis 并由检查脚本守住。
 - **方向语义判定**：以业务/运营/策划/内容/流程提效为主体的岗位 → APPROVE；若 `avoid` 或 `black_title` 已排除研发类，则岗位本质为写代码/做系统/算法/前后端/全栈/测试/运维/大模型开发 → REJECT。
+- **策划岗行业反约束（26.12.04）**：标题含「策划」但同时命中游戏/系统策划/数值/关卡/战斗/玩法/文案策划/建筑/室内设计/景观/规划/家装/工装/空间设计/UI/交互/原画/剧情/引擎 等词 → 规则层直接 REJECT（这类是游戏与设计口，不是业务运营策划，12.04 真投已误投过「系统策划」）；若同时命中住宿文旅信号（酒店/民宿/文旅/景区/度假等）则降 REVIEW 交语义层，避免误杀文旅、酒店活动策划。
 
 ---
 
@@ -227,6 +263,11 @@ python <SKILL_DIR>/scripts/serial_loop.py --step finish
    - 120 次触发 comm_limit **不是封顶**：脚本会先关掉叠加弹窗、清障后**自动复投一次**，复投成功即正常计入；只有 150 次触发 fatal_limit 才终止并 finish。**严禁把 120 当硬顶提前停，也严禁手动改判断逻辑或手动补投。**
    - 上限提示会叠加 2~6 层遮罩，挡住卡片点击时表现为「点了没反应」，历史上被误记为大量失败。脚本已含投递前 preflight 清障。
    - **连续 3 条 comm_limit（清障 + 复投均无效）= 页面被遮挡或平台真封顶**，脚本自动停批。此时必须停下向用户说明「疑似遮罩残留或已达上限」，由用户确认页面状态后再 `--step init` 续投；**禁止自行刷新、禁止绕过脚本硬投**。
+   - **画像不适配弹窗（`profile_mismatch`，26.11.27-a 起）**：点「立即沟通」后平台可能弹出 `div.chat-block-dialog`——标题「工作经历不匹配」，正文「您的工作经历与该岗位要求不匹配，得到回复的概率较低，建议您选择其他职位沟通」，可见按钮只有「个人中心」链接，**没有确认/继续按钮**。判定与处置固定为：
+     - 引擎在每个 fatal 判定点先探该弹窗（选择器探测 + 正文兜底），命中即**先关闭再返回** `profile_mismatch`；关闭只点关闭图标 / 「知道了」类关闭语义，**绝不点「继续沟通」「仍要沟通」**，不得替用户向已被拒岗位硬发消息；
+     - 该状态**归 skip 类**：台账记终止态、跨会话不再重投；**不计入 `consecutive_unknown`**，不触发连续 3 次熔断（此前误落 `unknown` 导致熔断并提示"疑似每日上限"，属误诊）；
+     - 每次投递前 preflight 先清一次该弹窗残留，防止遮罩挡住卡片点击（表现为「点了没反应」）；连续 5 条命中提示调整关键词或画像；
+     - 因弹窗在场而同时出现的「今日已与 N 位 BOSS 沟通过」字样不得判成 `comm_limit`（否则会白跑清障复投），画像弹窗判定优先于两级上限解析；风控字样仍优先于画像弹窗。
 6. **运行期禁动页**：见核心原则第 5 条。
 7. 所有浏览器操作必须走 Kimi WebBridge，不可 CDP 直连。
 8. **强制 finish**：无论以何种方式终止，都必须执行 `--step finish` 生成投递汇总.html。

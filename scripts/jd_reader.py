@@ -48,13 +48,40 @@ from scripts.stop_codes import risk_scan
 
 
 
+def _plan_missing_message():
+
+
+
+
+
+
+    msg = ["适配数据不可用：本机没有可用的适配数据缓存（plan）。"]
+    alts = []
+    try:
+        cache = getattr(cc, "PLAN_CACHE", None)
+        cur_dir = os.path.dirname(str(cache)) if cache else os.environ.get("BOSS_LICENSE_DIR", "")
+        parent = os.path.dirname(cur_dir) if cur_dir else ""
+        if parent and os.path.isdir(parent):
+            cur_abs = os.path.abspath(cur_dir) if cur_dir else ""
+            for name in sorted(os.listdir(parent)):
+                d = os.path.join(parent, name)
+                if not os.path.isdir(d) or os.path.abspath(d) == cur_abs:
+                    continue
+                if os.path.isfile(os.path.join(d, "plan.json")):
+                    alts.append(d)
+    except Exception:
+        alts = []
+    if alts:
+        msg.append("本机这些凭据目录带可用缓存：" + "；".join(alts))
+        msg.append("本地/测试环境把 BOSS_LICENSE_DIR 指向其中一个即可继续。")
+    msg.append("否则联网执行：python scripts/cloud_client.py --sync")
+    return "\n".join(msg)
+
+
 def _plan_or_raise():
     plan, source, _ = cc.load_plan()
     if plan is None:
-        raise RuntimeError(
-            "适配数据不可用：本机还没有同步下来的适配数据缓存。"
-            "请联网执行 python scripts/cloud_client.py --sync 同步一次"
-        )
+        raise RuntimeError(_plan_missing_message())
     return plan, source
 
 

@@ -55,7 +55,7 @@
   "anon_company_forbidden": true,
   "anon_company_rule": "公司名以「某」开头或含某大型/某知名/某中型/某小型/某上市等模糊指代=猎头代招/匿名岗位，一律不投",
   "direction_priority": "（选填。若有多类同等权重方向，在此说明，并在 search_keywords 中让它们紧邻排列、同批覆盖。单选方向可留空。）",
-  "salary_rule": "按薪资区间**下限**判定是否达标（下限 < min_salary_k 即拒），上限不用于放行；min_salary_k = 0 表示不限制。面议等无法解析下限的薪资按不达标处理。兼职/日结/时薪岗不套用本规则，走 part_time_policy 三项门槛。",
+  "salary_rule": "按薪资区间上限判定是否达标（上限 ≥ min_salary_k 即通过，下限低但上限达标按可谈处理）；min_salary_k = 0 表示不限制。面议等无法解析区间的按薪资待取证交语义层，兼职/日结/时薪岗不套用本规则，走 part_time_policy 三项门槛。",
   "core_prefer": [
     "运营",
     "内容运营",
@@ -93,5 +93,27 @@
     "贷款",
     "理财",
     "催收"
-  ]
+  ],
+  "pacing": {
+    "_说明": "投递节奏（26.12.02-b 新增，选填）。enabled=true 时每次投递前保证距上次投递 min_gap~max_gap 秒的随机间隔，每连投 burst 份插入一次 burst_rest_min~burst_rest_max 秒长休。目的：把机器节奏压成人节奏，降低平台被动风控导致的「点了没回执」。全部填 0 等于关闭。",
+    "enabled": true,
+    "min_gap": 4,
+    "max_gap": 9,
+    "burst": 10,
+    "burst_rest_min": 25,
+    "burst_rest_max": 45
+  },
+  "strict_jd_gate": true,
+  "_strict_jd_gate_说明": "26.12.02-b 新增。true=decide 阶段若判定 APPROVE 但 current_jd.json 不是本条岗位的 JD，直接拒绝投递并提示重读（防投错岗位）。调试时可临时设 false 只告警。",
+  "evidence_poll": {
+    "_说明": "投递结果确认（26.12.03 新增，选填）。投完一条后最多再看 rounds 轮、每轮间隔 interval 秒，确认页面是否已变成「继续沟通」；确认到就提前结束，等满仍未确认则按原有口径记录。调大更保守但更慢，enabled=false 或 rounds=0 等于只看一次。",
+    "enabled": true,
+    "rounds": 4,
+    "interval": 0.8
+  },
+  "chat_verify": {
+    "_说明": "投递后会话核验（26.12.03-b 新增，26.12.03-d 完善，选填）。页面上的提示文案不一定是实情，所以投递结束后会打开 BOSS 消息列表，按最近 limit 条投递逐条比对是否出现该公司会话，结果写入 chat_verify.json，命中的会回写到投递台账的 chat_verified 字段。公司名被平台脱敏成“某…公司”时改按职位关键词兜底比对，仍未比中的单列为“匿名未比中”，不算投递异常。整个过程只看不点，读完自动切回原页面。想跳过可设 enabled=false。",
+    "enabled": true,
+    "limit": 20
+  }
 }

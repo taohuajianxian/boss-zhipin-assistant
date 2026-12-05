@@ -156,15 +156,56 @@ def append_cache(new_jobs, filepath="surface_cache.json"):
 
     existing = []
     if os.path.exists(filepath):
-        with open(filepath, 'r', encoding='utf-8') as f:
+        with open(filepath, 'r', encoding='utf-8-sig') as f:
             existing = json.load(f)
 
     existing.extend(new_jobs)
+    existing = _dedupe_and_trim(existing)
 
     atomic_dump_json(filepath, existing, indent=2)
 
-    print(f"[缓存] 追加 {len(new_jobs)} 条，总计 {len(existing)} 条至 {filepath}")
+    print(f"[缓存] 追加 {len(new_jobs)} 条，去重裁剪后总计 {len(existing)} 条至 {filepath}")
     return len(existing)
+
+
+def _dedupe_and_trim(jobs, max_items=None):
+
+
+
+
+
+
+
+
+
+
+    limit = max_items
+    if limit is None:
+        try:
+            limit = int(os.environ.get("SURFACE_CACHE_MAX", "1200"))
+        except (TypeError, ValueError):
+            limit = 1200
+    if limit <= 0:
+        limit = 1200
+
+    order = []
+    latest = {}
+    no_id = []
+    for job in jobs or []:
+        if not isinstance(job, dict):
+            continue
+        jid = str(job.get("jobId") or "").strip()
+        if not jid:
+            no_id.append(job)
+            continue
+        if jid not in latest:
+            order.append(jid)
+        latest[jid] = job
+
+    merged = [latest[jid] for jid in order] + no_id
+    if len(merged) > limit:
+        merged = merged[-limit:]
+    return merged
 
 
 def load_cache(filepath="surface_cache.json"):
@@ -172,7 +213,7 @@ def load_cache(filepath="surface_cache.json"):
     if not os.path.exists(filepath):
         print(f"[缓存] 文件不存在: {filepath}")
         return []
-    with open(filepath, 'r', encoding='utf-8') as f:
+    with open(filepath, 'r', encoding='utf-8-sig') as f:
         jobs = json.load(f)
     print(f"[缓存] 已加载 {len(jobs)} 条 from {filepath}")
     return jobs

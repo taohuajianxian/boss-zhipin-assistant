@@ -46,6 +46,15 @@ HARD_EXCLUDE_TITLE = [
 ]
 
 
+
+
+
+CORE_INDUSTRY_WORDS = [
+    "文旅", "酒店", "民宿", "景区", "度假", "乐园", "泛娱乐", "娱乐", "MCN",
+    "票务", "内容", "新媒体", "AI", "人工智能", "大模型", "OTA", "公寓", "营地", "康养",
+]
+
+
 CORE_INDUSTRY_EXTRA = ["OTA", "民宿", "度假", "公寓", "旅游", "酒店集团", "客房", "前厅部"]
 
 
@@ -74,6 +83,67 @@ JOB_TYPE_EXCLUDE = [
     "拍剪", "剪辑", "后期制作", "后期剪辑", "视频制作", "短视频制作",
     "摄像", "摄影", "美工", "平面设计", "视觉设计", "UI设计", "插画",
     "AI训练师", "训练师", "数据标注", "标注员", "内容审核",
+]
+
+
+
+
+
+
+
+FUNCTION_EXCLUDE_HARD = [
+
+    "演员", "演艺", "舞蹈", "歌手", "驻唱", "主持", "NPC", "npc", "模特",
+    "群众演员", "替身", "妆造", "化妆师",
+
+    "服务员", "店员", "导购", "收银", "迎宾", "传菜", "客房服务", "管家",
+    "观光车", "售票", "检票", "安保", "保安", "保洁", "司机", "泊车", "炊事",
+
+    "财务", "会计", "出纳", "审计", "税务", "人事", "招聘专员", "行政",
+    "法务", "前台", "文员", "档案", "采购", "人力资源", "HRBP", "HR（", "HR(", "综合服务HR",
+
+    "后勤", "园务", "保育", "幼教", "幼儿园", "宿管", "校医", "食堂", "配餐",
+    "物业经理", "仓管", "库管", "维修工", "设备维修", "水电工",
+]
+
+
+
+
+
+
+
+
+BIZ_SALES_HARD = ["销售", "招商", "渠道经理", "拓展经理"]
+
+BIZ_SALES_PATTERN = re.compile(r"(?<!电子)商务|(?<![a-zA-Z])BD(?![a-zA-Z])|bd经理")
+
+LIVE_RECRUIT_PATTERN = re.compile(
+    r"个播|团播|公会|签约|保底|招募|才艺主播|颜值主播|娱乐主播|主播招募|扶持")
+
+
+
+OPERATION_FUNCTIONS = [
+    "运营", "策划", "管理", "主管", "经理", "专员", "店长", "操盘", "内容",
+    "编辑", "增长", "投放", "投流", "产品", "营销", "市场", "品牌", "活动",
+    "项目", "统筹", "执行", "策划师", "储备干部", "负责人",
+]
+
+
+
+LOW_BARRIER_SIGNALS = [
+    "可无经验", "无经验可", "接受小白", "接受新人", "小白可", "应届可",
+    "包住宿", "包吃住", "学历不限", "经验不限", "急招", "当天上岗",
+]
+
+
+
+
+
+PLANNING_WORD = "策划"
+PLANNING_INDUSTRY_EXCLUDE = [
+    "游戏", "系统策划", "数值", "关卡", "战斗策划", "玩法", "文案策划",
+    "建筑", "室内设计", "景观", "规划设计", "城市规划", "家装", "工装", "空间设计",
+    "UI", "交互设计", "原画", "剧情", "引擎",
 ]
 
 
@@ -112,10 +182,12 @@ NON_MONTHLY_SALARY = ["元/天", "元/时", "元/周", "元/小时", "元/次"]
 
 
 
+
+
 ANON_COMPANY_PATTERN = re.compile(
-    r"^(某|某某)(大型|知名|中型|小型|上市|外资|国有|民营|互联网|连锁)?(企业|公司|集团|单位|平台)"
-    r"$|^(某|某某)(大型|知名|中型|小型|上市)(企业|公司|集团)"
-    r"|^(知名|大型|上市)(企业|公司|集团)$")
+    r"^(某|某某)"
+    r"|某(大型|知名|中型|小型|上市|公司|集团|企业)"
+    r"|^(知名|大型|上市)")
 
 
 SALARY_RANGE = re.compile(r"(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)\s*[Kk千]")
@@ -232,6 +304,39 @@ def city_from_title(title, target_city=""):
     return ""
 
 
+def remote_city_from_text(text, target_city=""):
+
+
+
+
+
+
+    if not text or not target_city:
+        return ""
+    body = str(text)
+    allow = set(CITY_WHITELIST_EXTRA)
+    allow.add(str(target_city))
+    for m in LOCATION_MARKERS:
+        for c in CITY_NAMES:
+            if c in allow:
+                continue
+            if f"{m}{c}" in body or f"{m}：{c}" in body or f"{m}:{c}" in body:
+                return c
+    for c in CITY_NAMES:
+        if c in allow:
+            continue
+        if f"在{c}办公" in body or f"在{c}上班" in body:
+            return c
+
+    for m in re.finditer(r"base\s*地?\s*[：: ]?\s*([\u4e00-\u9fa5]{2,4})", body, flags=re.I):
+        seg = m.group(1)
+        for c in CITY_NAMES:
+            if c in allow or c not in seg:
+                continue
+            return c
+    return ""
+
+
 def _profile(profile=None):
     return profile if profile is not None else USER_PROFILE
 
@@ -285,6 +390,20 @@ def _rule_screen_impl(job, profile=None):
         return {"verdict": "REJECT", "reason": f"标题含低价值岗词「{'/'.join(hit[:2])}」", "rule": "标题硬排除"}
 
 
+
+    if PLANNING_WORD in title:
+        _pi = _hit(title, PLANNING_INDUSTRY_EXCLUDE)
+        if _pi:
+            _pretain = _hit(title, RETAIN_SIGNALS)
+            if _pretain:
+                return {"verdict": "REVIEW",
+                        "reason": f"策划岗含行业词「{'/'.join(_pi[:2])}」但含住宿文旅信号「{'/'.join(_pretain[:2])}」，需语义判断",
+                        "rule": "策划行业反约束"}
+            return {"verdict": "REJECT",
+                    "reason": f"策划行业反约束「{'/'.join(_pi[:2])}」：非业务/运营策划方向",
+                    "rule": "策划行业反约束"}
+
+
     hit = _hit(title, p.get("black_title") or [])
     if hit:
         return {"verdict": "REJECT", "reason": f"命中画像 black_title「{'/'.join(hit[:2])}」", "rule": "画像黑名单"}
@@ -300,6 +419,33 @@ def _rule_screen_impl(job, profile=None):
                     "reason": f"岗类词「{'/'.join(hit[:2])}」与方向词「{'/'.join(_dir[:2])}」共存，交语义层判定",
                     "rule": "岗类待判"}
         return {"verdict": "REJECT", "reason": f"标题含岗类排除词「{'/'.join(hit[:2])}」", "rule": "岗类排除"}
+
+
+
+
+    hit = _hit(title, FUNCTION_EXCLUDE_HARD)
+    if hit:
+        return {"verdict": "REJECT",
+                "reason": f"工种排除「{'/'.join(hit[:2])}」：非运营/策划方向",
+                "rule": "工种排除"}
+
+
+    _biz = _hit(title, BIZ_SALES_HARD)
+    if not _biz:
+        _m = BIZ_SALES_PATTERN.search(title or "")
+        if _m:
+            _biz = [_m.group(0)]
+    if _biz:
+        return {"verdict": "REJECT",
+                "reason": f"商务销售岗「{'/'.join(_biz[:2])}」：非运营/策划方向",
+                "rule": "商务销售排除"}
+
+
+    _live = LIVE_RECRUIT_PATTERN.search(title or "")
+    if _live:
+        return {"verdict": "REJECT",
+                "reason": f"直播招募/签约话术「{_live.group(0)}」",
+                "rule": "直播招募排除"}
 
 
     extra_c = p.get("c_exclude") or []
@@ -379,11 +525,31 @@ def _rule_screen_impl(job, profile=None):
             return {"verdict": "REVIEW", "reason": "面议薪资，需语义层确认", "rule": "面议"}
 
 
+
+
     core = list(p.get("core_prefer") or []) + CORE_INDUSTRY_EXTRA
     hay = title + " " + industry
     hit_core = _hit(hay, core)
+    if not hit_core:
+
+        _ind_hit = _hit(hay, CORE_INDUSTRY_WORDS)
+        _fn_hit = _hit(title, OPERATION_FUNCTIONS)
+        if _ind_hit and _fn_hit:
+            hit_core = [f"{_ind_hit[0]}+{_fn_hit[0]}"]
     if hit_core:
-        return {"verdict": "PASS", "reason": f"命中核心方向「{'/'.join(hit_core[:3])}」", "rule": "核心方向"}
+        _fn = _hit(title, OPERATION_FUNCTIONS)
+        _low = _hit(title, LOW_BARRIER_SIGNALS)
+        if not _fn:
+            return {"verdict": "REVIEW",
+                    "reason": f"仅命中行业方向「{'/'.join(hit_core[:3])}」未见运营/策划职能词，交语义层判定",
+                    "rule": "职能未取证"}
+        if _low:
+            return {"verdict": "REVIEW",
+                    "reason": f"命中核心方向「{'/'.join(hit_core[:3])}」但标题含门槛放宽信号「{'/'.join(_low[:2])}」，需语义层甄别",
+                    "rule": "低门槛待判"}
+        return {"verdict": "PASS",
+                "reason": f"命中核心方向「{'/'.join(hit_core[:3])}」+职能词「{'/'.join(_fn[:2])}」",
+                "rule": "核心方向"}
 
     generic = p.get("generic_prefer") or []
     hit_gen = _hit(hay, generic)
@@ -408,7 +574,7 @@ _RULE_STATS = {"calls": 0, "hits": {}, "verdicts": {}}
 def _rule_registry():
 
     import re as _re
-    names = _re.findall(r'"rule":\s*f?"([^"]+)"', open(__file__, "r", encoding="utf-8").read())
+    names = _re.findall(r'"rule":\s*f?"([^"]+)"', open(__file__, "r", encoding="utf-8-sig").read())
     out = []
     for n in names:
         if n and n not in out:

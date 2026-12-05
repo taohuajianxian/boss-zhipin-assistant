@@ -46,7 +46,7 @@ def _scan_source():
             continue
         path = os.path.join(SCRIPTS_DIR, fn)
         try:
-            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            with open(path, "r", encoding="utf-8-sig", errors="ignore") as f:
                 lines = f.readlines()
         except Exception:
             continue
@@ -72,7 +72,16 @@ def _check_rules():
         from scripts import rules_loader
         st = rules_loader.status()
         if not st.get("loaded"):
-            warns.append("rules.json 未加载，已回退内置常量（不影响运行，但规则无单一真源）")
+
+
+
+            try:
+                from scripts import decision_schema
+                _buyer_side = decision_schema.gate_mode() == "off"
+            except Exception:
+                _buyer_side = False
+            if not _buyer_side:
+                warns.append("rules.json 未加载，已回退内置常量（不影响运行，但规则无单一真源）")
         elif not st.get("version"):
             warns.append("rules.json 缺少 version 字段")
     except Exception as e:

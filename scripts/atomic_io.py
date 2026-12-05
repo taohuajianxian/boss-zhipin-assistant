@@ -46,10 +46,20 @@ def atomic_dump_json(path, data, indent=2):
     atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=indent))
 
 
-def atomic_load_json(path, default=None):
+def atomic_load_json(path, default=None, label=""):
+
+
+
+
+
+
 
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8-sig") as f:
             return json.load(f)
-    except (OSError, ValueError):
+    except OSError:
+        return default
+    except ValueError:
+        if label:
+            print("[WARN] 台账损坏，已按空台账继续: %s -> %s" % (label, path))
         return default

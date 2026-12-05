@@ -87,7 +87,7 @@ boss-zhipin-deliver/
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `target_city` / `city_code` | string | 目标城市及其城市码（必填） |
-| `min_salary_k` | number | 月薪**下限**门槛（K）；`0` = 不限制 |
+| `min_salary_k` | number | 月薪门槛（K），按区间**上限**判定（上限 ≥ 门槛即可谈）；`0` = 不限制 |
 | `daily_target` | number | 每日投递目标份数 |
 | `prefer` / `avoid` | string[] | 目标方向词 / 排除表述（AI 语义判断依据） |
 | `search_keywords` | string[] | 搜索关键词，**顺序即权重** |

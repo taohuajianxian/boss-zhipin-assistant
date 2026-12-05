@@ -88,6 +88,8 @@ _state = {
     "exhausted": False,
     "exhaust_reason": "",
     "batch_num": 0,
+    "page_num": 1,
+    "page_base": 0,
 }
 
 
@@ -103,7 +105,7 @@ def _load_state():
     global _state
     if os.path.exists(BATCH_STATE_FILE):
         try:
-            with open(BATCH_STATE_FILE, 'r', encoding='utf-8') as f:
+            with open(BATCH_STATE_FILE, 'r', encoding='utf-8-sig') as f:
                 saved = json.load(f)
                 _state.update(saved)
         except (json.JSONDecodeError, IOError) as e:
@@ -133,6 +135,9 @@ def navigate_to_recommend(city_code=_PROFILE_CITY):
 
     url = RECOMMEND_URL
 
+    from scripts.webbridge_client import clear_target_tab, set_target_tab, evaluate as _ev
+    clear_target_tab()
+
     ok, _tab_id, _tab_url, _detail = ensure_active_tab_ex(cleanup=True)
     if not ok:
         print(f"[导航] ERROR: 无法建立独立 BOSS 标签页 ({_detail})")
@@ -140,7 +145,7 @@ def navigate_to_recommend(city_code=_PROFILE_CITY):
     print(f"[导航] {url}")
     navigate(url, wait_range=(8, 10))
 
-    _landing = evaluate("window.location.href") or ""
+    _landing = _ev("window.location.href") or ""
     if _landing:
         set_target_tab(_landing)
 
@@ -195,7 +200,128 @@ def _check_end_marker():
     return result == "true"
 
 
-def _extract_new_jobs(from_index):
+def probe_pager():
+
+
+
+
+
+
+
+
+
+    js = r"""
+    (function(){
+      var out = {has_pager: false, cur: null, total: null, has_next: false, next_text: null};
+      var box = document.querySelector('.options-pages')
+             || document.querySelector('[class*="options-pages"]')
+             || document.querySelector('.pagination')
+             || document.querySelector('[class*="pagination"]')
+             || document.querySelector('[class*="page-area"]');
+      var next = null;
+      var nodes = document.querySelectorAll('a,button,span,div');
+      for (var i = 0; i < nodes.length; i++) {
+        var t = (nodes[i].innerText || '').trim();
+        if (t === '下一页') { next = nodes[i]; break; }
+      }
+      if (!next) next = document.querySelector('a[ka*="page-next"], a[ka="next"]');
+      if (!box && !next) return JSON.stringify(out);
+      out.has_pager = true;
+      var nums = [];
+      var scope = box || document;
+      var items = scope.querySelectorAll('a,span,li');
+      for (var j = 0; j < items.length; j++) {
+        var tt = (items[j].innerText || '').trim();
+        if (/^\d+$/.test(tt)) nums.push(parseInt(tt, 10));
+      }
+      if (nums.length) {
+        nums.sort(function(a, b){ return a - b; });
+        out.total = nums[nums.length - 1];
+      }
+      var sel = box ? box.querySelector('.selected, .cur, .active') : null;
+      if (sel && /^\d+$/.test((sel.innerText || '').trim())) {
+        out.cur = parseInt((sel.innerText || '').trim(), 10);
+      } else if (out.total) {
+        out.cur = 1;
+      }
+      if (next) {
+        var cls = String(next.className || '');
+        var dis = cls.indexOf('disabled') >= 0 || cls.indexOf('forbid') >= 0
+                  || next.getAttribute('disabled') !== null
+                  || String(next.getAttribute('aria-disabled') || '') === 'true';
+        out.has_next = !dis;
+        out.next_text = (next.innerText || '').trim();
+      }
+      return JSON.stringify(out);
+    })()
+    """
+    try:
+        raw = evaluate(js) or "{}"
+        data = json.loads(raw) if isinstance(raw, str) else (raw or {})
+    except Exception as e:
+        print(f"[分批] 分页探测失败({e})，按无分页器处理")
+        return {"has_pager": False, "cur": None, "total": None, "has_next": False}
+    return data
+
+
+def goto_next_page():
+
+    js = r"""
+    (function(){
+      var nodes = document.querySelectorAll('a,button,span,div');
+      for (var i = 0; i < nodes.length; i++) {
+        var t = (nodes[i].innerText || '').trim();
+        if (t === '下一页') { nodes[i].click(); return 'clicked'; }
+      }
+      var k = document.querySelector('a[ka*="page-next"], a[ka="next"]');
+      if (k) { k.click(); return 'clicked'; }
+      return 'not_found';
+    })()
+    """
+    try:
+        res = evaluate(js)
+    except Exception as e:
+        print(f"[分批] 翻页点击失败({e})")
+        return False
+    if str(res).strip() != "clicked":
+        print("[分批] 翻页失败: 未找到可点击的下一页")
+        return False
+    time.sleep(2.5)
+    for _ in range(6):
+        if _count_cards() > 0:
+            break
+        time.sleep(1.0)
+    print("[分批] ★ 已翻到下一页, 页内滚动计数已重置")
+    return True
+
+
+def _try_paging(stable_note):
+
+
+
+
+    info = probe_pager()
+    if not info.get("has_pager"):
+        print(f"[分批] 覆盖诊断: 本页无分页器(单页{_state.get('total_cards', 0)}条), "
+              f"滚动{stable_note}即为该关键词的全部可投岗位")
+        return False
+    print(f"[分批] 检测到分页器: 第{info.get('cur') or '?'}/{info.get('total') or '?'}页, "
+          f"下一页可用={info.get('has_next')}")
+    if not info.get("has_next"):
+        print("[分批] 分页器已无下一页")
+        return False
+    if not goto_next_page():
+        return False
+    _state["page_num"] = int(_state.get("page_num", 1) or 1) + 1
+    _state["page_base"] = int(_state.get("total_extracted", 0) or 0)
+    _state["total_cards"] = 0
+    _save_state()
+    print(f"[分批] 已进入第{_state['page_num']}页, 累计已提取{_state['total_extracted']}条")
+    return True
+
+
+def _extract_new_jobs(from_index, order_base=0):
+
 
 
 
@@ -228,7 +354,7 @@ def _extract_new_jobs(from_index):
 
     new_jobs = unique_jobs[from_index:]
     for i, job in enumerate(new_jobs):
-        job['page_order'] = from_index + i
+        job['page_order'] = order_base + from_index + i
 
 
     slim_jobs = []
@@ -284,11 +410,14 @@ def scroll_next_batch(cache_file="surface_cache.json"):
 
     _state["batch_num"] += 1
     batch_num = _state["batch_num"]
-    from_index = _state["total_extracted"]
 
-    print(f"\n[分批] === 第{batch_num}批 === 从 page_order={from_index} 开始")
+    _page_base = int(_state.get("page_base", 0) or 0)
+    from_index = _state["total_extracted"] - _page_base
+    print(f"\n[分批] === 第{batch_num}批 === 从 page_order={_page_base + from_index} 开始"
+          f"（第{_state.get('page_num', 1)}页, 页内偏移{from_index}）")
     print(f"[分批] 目标: 新增 {BATCH_SIZE} 条 (最多滚动 {MAX_SCROLLS_PER_BATCH} 次)")
-    print(f"[分批] 累计进度: 已提取{_state['total_extracted']}条, 已滚动{_state['total_scrolls']}次")
+    print(f"[分批] 累计进度: 已提取{_state['total_extracted']}条, 已滚动{_state['total_scrolls']}次"
+          f"/{MAX_TOTAL_SCROLLS}次上限(还可滑{max(0, MAX_TOTAL_SCROLLS - _state['total_scrolls'])}次)")
 
     stable_count = 0
     batch_scrolls = 0
@@ -304,6 +433,11 @@ def scroll_next_batch(cache_file="surface_cache.json"):
 
 
         if _check_end_marker():
+            if _try_paging("检测到底部标记"):
+                stable_count = 0
+                batch_scrolls = 0
+                from_index = _state["total_extracted"] - _page_base
+                continue
             _state["exhausted"] = True
             _state["exhaust_reason"] = "检测到底部标记"
             print(f"[分批] {_state['exhaust_reason']}")
@@ -332,6 +466,31 @@ def scroll_next_batch(cache_file="surface_cache.json"):
 
 
             if stable_count >= STABLE_THRESHOLD:
+                if _try_paging(f"连续{STABLE_THRESHOLD}次无新增"):
+                    stable_count = 0
+                    batch_scrolls = 0
+                    page_base = int(_state.get("page_base", 0) or 0)
+                    from_index = _state["total_extracted"] - page_base
+                    if page_base != _page_base:
+                        _page_base = page_base
+                    continue
+
+
+
+                if int(current_cards or 0) <= 0:
+                    print("[分批] ⛔ 页面上没有任何岗位卡片，疑似未加载完成或掉登录；"
+                          "本次不判穷尽，也不改关键词。请先确认页面已正常打开后重试")
+                    _save_state()
+                    return {
+                        "batch_num": batch_num,
+                        "new_jobs": [],
+                        "new_count": 0,
+                        "total_extracted": _state["total_extracted"],
+                        "total_cards": 0,
+                        "exhausted": False,
+                        "exhaust_reason": "",
+                        "error": "no_cards",
+                    }
                 _state["exhausted"] = True
                 _state["exhaust_reason"] = f"连续{STABLE_THRESHOLD}次无新增"
                 print(f"[分批] {_state['exhaust_reason']}")
@@ -345,7 +504,7 @@ def scroll_next_batch(cache_file="surface_cache.json"):
                 break
 
 
-    new_jobs = _extract_new_jobs(from_index)
+    new_jobs = _extract_new_jobs(from_index, order_base=_page_base)
 
     if new_jobs:
 
@@ -407,6 +566,9 @@ def reset_state():
         "exhausted": False,
         "exhaust_reason": "",
         "batch_num": 0,
+
+        "page_num": 1,
+        "page_base": 0,
     })
     _save_state()
     print("[状态] 已重置分批进度 (batch_state.json 已清零)")

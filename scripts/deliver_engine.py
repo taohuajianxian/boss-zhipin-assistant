@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 
 
 
@@ -37,12 +37,18 @@ import os
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL_DIR)
 
+try:
+    from scripts.atomic_io import atomic_load_json
+except ImportError:
+    from atomic_io import atomic_load_json
+
 from scripts.profile_loader import WORK_DIR, DAILY_TARGET
 
 from scripts.webbridge_client import (
     SESSION, evaluate, navigate, handle_popup, popup_residue,
     ensure_active_tab, ensure_active_tab_ex, get_target_tab, current_url,
     health_check,
+    chat_block_state, dismiss_chat_block,
     ProgressManager, register_signal_guard, SafeInterrupt,
 )
 from scripts.jd_reader import click_card_inplace
@@ -112,6 +118,26 @@ MAX_CONSECUTIVE_SELECTOR = 3
 
 
 
+
+
+
+PROFILE_MISMATCH_PATTERNS = [
+    "工作经历不匹配",
+    "工作经历与该岗位要求不匹配",
+    "与该岗位要求不匹配",
+    "得到回复的概率较低",
+    "建议您选择其他职位沟通",
+]
+
+PROFILE_MISMATCH_HINT = 5
+
+
+
+
+
+
+
+
 _RISK_WEAK_STREAK = 0
 
 
@@ -144,7 +170,7 @@ def check_risk_control(page_text):
 
 
 
-def check_delivery_target(progress_file=None):
+def check_delivery_target(progress_file=None, quiet=False):
 
 
 
@@ -155,40 +181,63 @@ def check_delivery_target(progress_file=None):
 
 
 
+    try:
+        from scripts.profile_loader import effective_daily_target as _eff_tgt
 
 
-
-
-
-    if progress_file is None:
-        progress_file = os.path.join(WORK_DIR, "stream_progress.json")
-
-
-    delivered_count = None
+        tgt = _eff_tgt(globals().get("DAILY_TARGET"))
+    except Exception:
+        tgt = globals().get("DAILY_TARGET", 20)
+    today_count = None
+    cumulative = None
+    ghost = 0
+    unrefreshed = 0
     try:
         from scripts import stats_core
         _st = stats_core.compute()
-        delivered_count = _st["cumulative"]["success"]
+        _tj = _st.get("today") or {}
+
+
+
+        today_count = int(_tj.get("success") or 0)
+        unrefreshed = int(_tj.get("unrefreshed") or 0)
+        ghost = int(_tj.get("ghost") or 0)
+        cumulative = int((_st.get("cumulative") or {}).get("success") or 0)
     except Exception:
-        delivered_count = None
-    if delivered_count is None:
-        pm = ProgressManager(progress_file)
-        pm.load()
-        delivered_count = getattr(pm, 'delivered_count', 0) or len(getattr(pm, 'delivered', []))
-    target_met = delivered_count >= DAILY_TARGET
-    remaining = max(0, DAILY_TARGET - delivered_count)
+        today_count = None
+    if today_count is None:
+
+        try:
+            pm = ProgressManager(progress_file) if progress_file else ProgressManager()
+            pm.load()
+            today_count = getattr(pm, "delivered_count", 0) or 0
+        except Exception:
+            today_count = 0
+        cumulative = today_count
+    target_met = today_count >= tgt
+    remaining = max(0, tgt - today_count)
 
     result = {
         "target_met": target_met,
-        "delivered_count": delivered_count,
-        "target": DAILY_TARGET,
+        "delivered_count": today_count,
+        "today_count": today_count,
+        "cumulative": cumulative,
+        "target": tgt,
         "remaining": remaining,
+        "ghost": ghost,
+        "unrefreshed": unrefreshed,
     }
 
-    print(f"[目标] 已投递 {delivered_count}/{DAILY_TARGET}" + 
-          (f" ★ 已达标！" if target_met else f" (还差 {remaining})"))
+    if not quiet:
+        print(f"[目标] 今日已投递 {today_count}/{tgt}（累计 {cumulative}）" +
+              (" ★ 今日已达标！" if target_met else f" (今日还差 {remaining})"))
+    if ghost and not quiet:
+        print(f"[目标] 提示：{ghost} 份消息列表暂未刷出会话（BOSS 页面刷新延迟，不计失败、不需补投）")
+    if unrefreshed and not quiet:
+        print(f"[目标] 提示：{unrefreshed} 份消息列表暂未刷出会话（BOSS 页面刷新延迟，按成功计入）")
 
     return result
+
 
 
 
@@ -224,6 +273,54 @@ def _text_snippet(text, keyword, span=120):
     return text[start:end].replace('\n', ' ').strip()
 
 
+_EVIDENCE_PROBE_JS = """
+(function(){
+    var sels = '.dialog-wrap, .greet-pop, .dialog-container, .layer-dialog, ' +
+               '.ant-modal-wrap, .dialog-body, .dialog-content, .pop-content, ' +
+               '.tips-content, .toast, .message, .ant-message, .greet-msg';
+    var nodes = document.querySelectorAll(sels);
+    var dialogTexts = [];
+    for (var i = 0; i < nodes.length; i++) {
+        var d = nodes[i];
+        var rect = d.getBoundingClientRect();
+        var style = window.getComputedStyle(d);
+        if (rect.width > 0 && rect.height > 0 && style.display !== 'none'
+            && style.visibility !== 'hidden') {
+            dialogTexts.push(d.innerText || '');
+        }
+    }
+    var pageText = document.body ? (document.body.innerText || '') : '';
+    return JSON.stringify({
+        dialog: dialogTexts.join('\n').substring(0, 2000),
+        page: pageText.substring(0, 4000)
+    });
+})()
+"""
+
+
+def _split_evidence_scopes(raw):
+
+
+
+
+
+
+    if isinstance(raw, dict):
+        return (str(raw.get('dialog') or ''), str(raw.get('page') or ''), True)
+    text = str(raw or '')
+    if not text:
+        return ('', '', False)
+    obj = None
+    if text.lstrip().startswith('{'):
+        try:
+            obj = json.loads(text)
+        except Exception:
+            obj = None
+    if isinstance(obj, dict) and ('dialog' in obj or 'page' in obj):
+        return (str(obj.get('dialog') or ''), str(obj.get('page') or ''), True)
+    return (text, '', False)
+
+
 def grab_greet_evidence():
 
 
@@ -233,40 +330,37 @@ def grab_greet_evidence():
 
 
 
+    dialog_raw, page_raw, scoped = _split_evidence_scopes(evaluate(_EVIDENCE_PROBE_JS) or "")
 
+    dialog = dialog_raw.replace('\r', ' ').replace('\n', ' ').strip()
+    page = page_raw.replace('\r', ' ').replace('\n', ' ').strip()
+    flat = (dialog + ' ' + page).strip() if scoped else dialog
 
-    text = evaluate("""
-    (function(){
-        var texts = [];
-        var sels = '.dialog-wrap, .greet-pop, .dialog-container, .layer-dialog, ' +
-                   '.ant-modal-wrap, .dialog-body, .dialog-content, .pop-content, ' +
-                   '.tips-content, .toast, .message, .ant-message, .greet-msg';
-        var nodes = document.querySelectorAll(sels);
-        for (var i = 0; i < nodes.length; i++) {
-            var d = nodes[i];
-            var rect = d.getBoundingClientRect();
-            var style = window.getComputedStyle(d);
-            if (rect.width > 0 && rect.height > 0 && style.display !== 'none'
-                && style.visibility !== 'hidden') {
-                texts.push(d.innerText || '');
-            }
-        }
-        texts.push(document.body ? (document.body.innerText || '') : '');
-        return texts.join('\\n').substring(0, 4000);
-    })()
-    """) or ""
-
-    flat = text.replace('\r', ' ').replace('\n', ' ')
+    _blocked_pat = detect_profile_mismatch(flat)
+    if _blocked_pat:
+        return {'matched': False, 'kind': '', 'scope': '', 'snippet': '',
+                'blocked': True, 'block_pattern': _blocked_pat}
 
     for kw in _GREET_PROOF_KEYWORDS:
-        if kw in flat:
-            return {'matched': True, 'kind': kw, 'snippet': _text_snippet(flat, kw)}
+        if kw in dialog:
+            return {'matched': True, 'kind': kw, 'scope': 'dialog',
+                    'snippet': _text_snippet(dialog, kw)}
+
+    if scoped:
+        for kw in _GREET_PROOF_KEYWORDS:
+            if kw in page:
+                return {'matched': False, 'kind': 'page:' + kw, 'scope': 'page',
+                        'snippet': _text_snippet(page, kw)}
 
     for kw in _GREET_WEAK_KEYWORDS:
-        if kw in flat:
-            return {'matched': False, 'kind': f'weak:{kw}', 'snippet': _text_snippet(flat, kw)}
+        if kw in dialog:
+            return {'matched': False, 'kind': 'weak:' + kw, 'scope': 'dialog',
+                    'snippet': _text_snippet(dialog, kw)}
+        if scoped and kw in page:
+            return {'matched': False, 'kind': 'weak:' + kw, 'scope': 'page',
+                    'snippet': _text_snippet(page, kw)}
 
-    return {'matched': False, 'kind': '', 'snippet': ''}
+    return {'matched': False, 'kind': '', 'scope': '', 'snippet': ''}
 
 
 def handle_greet_popup():
@@ -361,6 +455,69 @@ def click_stay_on_page():
 
 
 
+def detect_profile_mismatch(page_text):
+
+
+
+
+
+
+
+    if not page_text:
+        return ''
+    for pattern in PROFILE_MISMATCH_PATTERNS:
+        if pattern in page_text:
+            return pattern
+    return ''
+
+
+def _close_profile_block():
+
+    try:
+        present, _text = chat_block_state()
+        if not present:
+            return 'absent'
+        return dismiss_chat_block()
+    except Exception as e:
+        return f'dismiss_error:{type(e).__name__}'
+
+
+def _wait_profile_block(timeout=4.0, interval=0.4):
+
+
+
+
+
+
+
+
+    deadline = time.time() + max(0.0, timeout)
+    while True:
+        present, text = chat_block_state()
+        if present:
+            return True, text
+        if time.time() >= deadline:
+            return False, ""
+        time.sleep(interval)
+
+
+def finalize_delivery_status(status, detail, block_present, block_text, close_how='absent'):
+
+
+
+
+
+
+    if not block_present:
+        return status, detail
+    if status == 'profile_mismatch':
+        tag = f"[已关闭弹窗: {close_how}]"
+        return status, detail if tag in detail else f"{detail} {tag}"
+    return 'profile_mismatch', (
+        f"平台判定画像不适配(收尾复检命中): {(block_text or '')[:60]} [已关闭弹窗: {close_how}]"
+    )
+
+
 def _check_fatal_patterns():
 
 
@@ -397,9 +554,20 @@ def _check_fatal_patterns():
         return 'login_expired', f"页面跳转登录: {current_url[:80]}"
 
 
+
+
     risk_hit, risk_level, risk_detail = check_risk_control(page_text)
     if risk_hit:
         return 'risk_control', f"{risk_detail}[{risk_level}]"
+
+
+
+    _block_present, _block_text = chat_block_state()
+    if _block_present:
+        return 'profile_mismatch', f"平台判定画像不适配(chat-block-dialog): {_block_text[:60]}"
+    _mismatch = detect_profile_mismatch(page_text)
+    if _mismatch:
+        return 'profile_mismatch', f"平台判定画像不适配: {_mismatch}"
 
 
 
@@ -454,30 +622,81 @@ def _get_chat_button_text():
 
 
 
+
+
+_DEFAULT_EVIDENCE_POLL = {"enabled": True, "rounds": 6, "interval": 0.8}
+
+
+def _evidence_poll_config():
+
+    cfg = dict(_DEFAULT_EVIDENCE_POLL)
+    try:
+        from scripts.profile_loader import get_profile
+        prof = get_profile() or {}
+        sect = prof.get('evidence_poll') if isinstance(prof, dict) else None
+        if isinstance(sect, dict):
+            for k in _DEFAULT_EVIDENCE_POLL:
+                if sect.get(k) is not None:
+                    cfg[k] = sect[k]
+    except Exception:
+        pass
+    try:
+        cfg['enabled'] = bool(cfg['enabled'])
+        cfg['rounds'] = max(0, min(10, int(cfg['rounds'])))
+        cfg['interval'] = max(0.0, min(5.0, float(cfg['interval'])))
+    except Exception:
+        cfg = dict(_DEFAULT_EVIDENCE_POLL)
+    return cfg
+
+
+def _poll_chat_button_evidence(btn_text):
+
+
+
+
+
+
+
+    cfg = _evidence_poll_config()
+    if not cfg.get('enabled') or int(cfg.get('rounds', 0)) <= 0:
+        return btn_text, ''
+    for _ in range(int(cfg['rounds'])):
+        try:
+            time.sleep(float(cfg['interval']))
+        except Exception:
+            return btn_text, ''
+        try:
+            _pb, _pb_txt = chat_block_state()
+        except Exception:
+            _pb, _pb_txt = False, ''
+        if _pb:
+            return btn_text, (_pb_txt or '')
+        try:
+            _t = _get_chat_button_text()
+        except Exception:
+            _t = ''
+        if '继续沟通' in _t:
+            return _t, ''
+    return btn_text, ''
+
+
+
+
+
+
 def deliver_inplace(job_id, job_info=None):
 
 
 
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+    try:
+        from scripts.serial_loop import ensure_target_tab_or_halt as _ensure_tab_or_halt
+        _tab_ok, _tab_reason = _ensure_tab_or_halt()
+        if not _tab_ok:
+            return 'fail', f'tab 一致性校验失败(原因码:{_tab_reason}), 停止投递'
+    except Exception as e:
+        print(f"[投递] ⚠ tab 一致性前置校验异常({e}), 继续执行")
 
     title = (job_info or {}).get('title', '')[:25] if job_info else job_id
 
@@ -491,6 +710,27 @@ def deliver_inplace(job_id, job_info=None):
 
 
 
+
+
+
+
+    _pb_present, _pb_text = chat_block_state()
+    if _pb_present:
+        _pb_how = dismiss_chat_block()
+        print(f"[投递] preflight 清理画像不适配弹窗残留: {_pb_how} ({_pb_text[:40]})")
+
+
+
+        _pb_still, _pb_still_txt = chat_block_state()
+        if _pb_still:
+
+            time.sleep(1.5)
+            _pb_still, _pb_still_txt = chat_block_state()
+        if _pb_still:
+            return 'fail', (
+                f'画像弹窗无法关闭({_pb_how})，遮罩会挡住卡片点击，跳过本条'
+                f'[{(_pb_still_txt or "")[:40]}]'
+            )
 
     _residue = popup_residue()
     if _residue > 0:
@@ -551,9 +791,24 @@ def deliver_inplace(job_id, job_info=None):
         return 'selector_broken', '点击时按钮消失'
 
 
-    time.sleep(2)
+
+
+
+    time.sleep(1)
+    _pb_hit, _pb_txt = _wait_profile_block()
+    if _pb_hit:
+        _how0 = _close_profile_block()
+        return 'profile_mismatch', (
+            f"平台判定画像不适配(chat-block-dialog): {_pb_txt[:60]} [已关闭弹窗: {_how0}]"
+        )
+    time.sleep(1)
     fatal_status, fatal_detail = _check_fatal_patterns()
     if fatal_status:
+
+
+        if fatal_status == 'profile_mismatch':
+            _how = _close_profile_block()
+            return 'profile_mismatch', f"{fatal_detail} [已关闭弹窗: {_how}]"
         return fatal_status, fatal_detail
 
 
@@ -581,8 +836,12 @@ def deliver_inplace(job_id, job_info=None):
             greet_ev = post_ev
 
     greet_verified = bool(greet_ev.get('matched'))
+    _ev_scope = str(greet_ev.get('scope') or '')
+    _scope_txt = '弹窗' if _ev_scope == 'dialog' else ('全页' if _ev_scope == 'page' else '')
     greet_tag = f"证据:{greet_ev['kind']}" if greet_verified else (
         f"弱证据:{greet_ev['kind']}" if greet_ev.get('kind') else '无弹窗证据')
+    if greet_ev.get('kind') and _scope_txt:
+        greet_tag += f"({_scope_txt})"
     if greet_ev.get('snippet'):
         greet_tag += f"|{greet_ev['snippet'][:80]}"
 
@@ -600,9 +859,41 @@ def deliver_inplace(job_id, job_info=None):
 
     fatal_status, fatal_detail = _check_fatal_patterns()
     if fatal_status:
+        if fatal_status == 'profile_mismatch':
+            _how = _close_profile_block()
+            return 'profile_mismatch', f"{fatal_detail} [已关闭弹窗: {_how}]"
         return fatal_status, fatal_detail
 
+
+
+
+    _fin_hit, _fin_txt = _wait_profile_block(timeout=1.2, interval=0.4)
+    if _fin_hit:
+        _how_f = _close_profile_block()
+        return 'profile_mismatch', (
+            f"平台判定画像不适配(终检命中): {_fin_txt[:60]} [已关闭弹窗: {_how_f}]"
+        )
+
     btn_text = _get_chat_button_text()
+
+
+
+
+
+    if not greet_verified and '继续沟通' not in btn_text:
+        btn_text, _pb_recheck_txt = _poll_chat_button_evidence(btn_text)
+        if _pb_recheck_txt:
+            _how_r = _close_profile_block()
+            return 'profile_mismatch', (
+                f"平台判定画像不适配(复采命中): {_pb_recheck_txt[:60]} [已关闭弹窗: {_how_r}]"
+            )
+
+        _post_status, _post_detail = _check_fatal_patterns()
+        if _post_status in ('risk_control', 'login_expired'):
+            return _post_status, f"{_post_detail} [复采期间命中]"
+        if _post_status == 'profile_mismatch':
+            _how_p = _close_profile_block()
+            return 'profile_mismatch', f"{_post_detail} [已关闭弹窗: {_how_p}]"
 
 
 
@@ -645,8 +936,12 @@ def run_batch(jobs_file, progress_file="stream_progress.json", max_count=0):
         print(f"无法建立/校验标签页: {_terr}")
         return None
 
-    with open(jobs_file, 'r', encoding='utf-8') as f:
-        jobs = json.load(f)
+
+
+    jobs = atomic_load_json(jobs_file, default=None, label="jobs_to_deliver")
+    if not isinstance(jobs, list):
+        print(f"岗位台账不可用或已损坏，拒绝投递: {jobs_file}")
+        return None
 
     unapproved = [j for j in jobs if j.get('decision') != 'APPROVE']
     if unapproved:
@@ -661,7 +956,7 @@ def run_batch(jobs_file, progress_file="stream_progress.json", max_count=0):
     actual_to_deliver = min(len(to_deliver), max_to_deliver)
 
     print(f"SESSION: {SESSION}")
-    print(f"本批 {len(jobs)} 条，已投 {pm.delivered_count} 条，待投 {len(to_deliver)} 条，本批上限 {max_to_deliver}")
+    print(f"本批 {len(jobs)} 条，本次会话已投 {pm.delivered_count} 条，待投 {len(to_deliver)} 条，本批上限 {max_to_deliver}")
     print("=" * 60)
 
     stats = {
@@ -738,7 +1033,8 @@ def run_batch(jobs_file, progress_file="stream_progress.json", max_count=0):
 
         target_check = check_delivery_target(progress_file)
         if target_check["target_met"]:
-            print(f"\n★ 投递目标 {DAILY_TARGET} 份已达成！停止投递")
+
+            print(f"\n★ 今日投递目标 {target_check['target']} 份已达成（当天口径）！停止投递")
             break
 
         time.sleep(random.uniform(2, 3.5))

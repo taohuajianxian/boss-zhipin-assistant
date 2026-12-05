@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 
 
 
@@ -48,9 +48,11 @@ if _ROOT not in sys.path:
 import json
 
 try:
-    from scripts.atomic_io import atomic_dump_json, atomic_write_text
+    from scripts.atomic_io import (
+        atomic_dump_json, atomic_write_text, atomic_load_json,
+    )
 except ImportError:
-    from atomic_io import atomic_dump_json, atomic_write_text
+    from atomic_io import atomic_dump_json, atomic_write_text, atomic_load_json
 
 import os
 import sys
@@ -62,6 +64,7 @@ SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL_DIR)
 
 from scripts.profile_loader import WORK_DIR, CITY_CODE as _PROFILE_CITY
+from scripts.profile_loader import WORK_DIR_SOURCE, selfcheck_configs
 from scripts import run_lock
 from scripts import entitlement as ent
 from scripts import cloud_client as cc
@@ -73,14 +76,22 @@ from scripts import decision_schema
 JD_TO_READ = os.path.join(WORK_DIR, "jd_to_read.json")
 CURRENT_JD = os.path.join(WORK_DIR, "current_jd.json")
 DECISION_FILE = os.path.join(WORK_DIR, "decision.json")
+
+
+LAST_DECISION_FILE = os.path.join(WORK_DIR, "decision_last.json")
 SERIAL_PROGRESS = os.path.join(WORK_DIR, "serial_progress.json")
 SURFACE_CACHE = os.path.join(WORK_DIR, "surface_cache.json")
 PROGRESS_FILE = os.path.join(WORK_DIR, "stream_progress.json")
 PAGE_WINDOW = os.path.join(WORK_DIR, "page_window.json")
 
+
+RECENT_RESULTS = os.path.join(WORK_DIR, "recent_results.json")
+RECENT_RESULTS_KEEP = 20
+
 from scripts.webbridge_client import (
     SESSION, evaluate, health_check, ensure_active_tab,
     ensure_active_tab_ex, get_target_tab, set_target_tab, current_url,
+    same_page,
     handle_popup, popup_residue,
     ProgressManager,
     is_terminal_fail_text,
@@ -90,9 +101,12 @@ from scripts.webbridge_client import (
 from scripts.jd_reader import read_jd_for_job
 from scripts.deliver_engine import (deliver_inplace, check_delivery_target, DAILY_TARGET,
                                     MAX_CONSECUTIVE_UNKNOWN, MAX_CONSECUTIVE_COMM,
-                                    MAX_CONSECUTIVE_SELECTOR)
+                                    MAX_CONSECUTIVE_SELECTOR, PROFILE_MISMATCH_HINT,
+                                    chat_block_state, dismiss_chat_block,
+                                    finalize_delivery_status)
 from scripts.recommend_loader import (
     navigate_to_recommend, scroll_next_batch, is_exhausted, get_state, reset_state,
+    MAX_TOTAL_SCROLLS, STABLE_THRESHOLD,
 )
 from scripts.keyword_evolver import (
     evaluate_page_results, get_next_keyword, add_evolved_keyword,
@@ -119,30 +133,220 @@ def _safe_clear(path):
     atomic_write_text(path, 'null')
 
 
-def load_serial_progress():
+def _archive_decision():
 
-    if os.path.exists(SERIAL_PROGRESS):
-        with open(SERIAL_PROGRESS, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-            if data is None:
-                return {
-                    "current_index": 0,
-                    "total": 0,
-                    "processed": [],
-                    "results": [],
-                    "batch_num": 0,
-                    "fatal_stop": False,
-                    "fatal_reason": "",
-                    "target_met": False,
-                    "consecutive_unknown_count": 0,
-                    "consecutive_comm_count": 0,
-                    "stop_reason": "",
-                    "stop_label": "",
-                    "stop_detail": "",
-                    "stop_manual": False,
-                    "stop_at": "",
-                }
-            return data
+
+
+
+    try:
+        if not os.path.exists(DECISION_FILE):
+            return
+        with open(DECISION_FILE, 'r', encoding='utf-8-sig') as f:
+            raw = f.read().strip()
+        if not raw or raw == 'null':
+            return
+        data = json.loads(raw)
+        if isinstance(data, dict) and data:
+            atomic_dump_json(LAST_DECISION_FILE, data, indent=2)
+    except Exception:
+        pass
+
+
+def _clear_decision_file():
+
+    _archive_decision()
+    if os.path.exists(DECISION_FILE):
+        _safe_clear(DECISION_FILE)
+
+
+def _prefer_full_company(surface_company, jd_data):
+
+
+
+
+
+    name = str(surface_company or '').strip()
+    detail = ''
+    if isinstance(jd_data, dict):
+        detail = str(jd_data.get('company') or '').strip()
+    if not detail or detail == name:
+        return name
+    truncated = name.endswith(('...', '…')) or (detail.startswith(name) and len(detail) > len(name))
+    return detail if (truncated or len(detail) > len(name)) else name
+
+
+def resolve_audit_job_id(decision_data, cur_jd):
+
+
+
+
+
+
+
+
+
+    if not isinstance(decision_data, dict):
+        decision_data = {}
+    if not isinstance(cur_jd, dict):
+        cur_jd = {}
+    return str(decision_data.get('jobId', '') or '') or str(cur_jd.get('jobId', '') or '')
+
+
+def apply_profile_mismatch(progress, detail, hint=PROFILE_MISMATCH_HINT):
+
+
+
+
+
+
+
+
+
+
+
+
+
+    progress['profile_mismatch_count'] = (progress.get('profile_mismatch_count') or 0) + 1
+    count = progress['profile_mismatch_count']
+    print(f"[串行] 跳过(画像不适配): 累计 {count} 条 - {detail}")
+
+    hinted = False
+    if count >= hint and not progress.get('profile_mismatch_hinted'):
+        progress['profile_mismatch_hinted'] = True
+        hinted = True
+        print(f"[串行] ★ 已有 {count} 条岗位被平台判定画像不适配，"
+              f"建议调整搜索关键词或岗位画像（改 user_profile.json 后重跑）")
+
+    progress['consecutive_unknown_count'] = 0
+    progress['consecutive_selector_count'] = 0
+    return {"count": count, "hinted": hinted}
+
+
+
+
+
+
+
+
+
+
+
+
+_DEFAULT_PACING = {
+    "enabled": True,
+    "min_gap": 4.0,
+    "max_gap": 9.0,
+    "burst": 10,
+    "burst_rest_min": 25.0,
+    "burst_rest_max": 45.0,
+}
+
+
+def _pacing_config():
+
+    cfg = dict(_DEFAULT_PACING)
+    try:
+        from scripts.profile_loader import get_profile
+        _prof = get_profile() or {}
+        _pace = _prof.get('pacing') if isinstance(_prof, dict) else None
+        if isinstance(_pace, dict):
+            for k in _DEFAULT_PACING:
+                if _pace.get(k) is not None:
+                    cfg[k] = _pace[k]
+    except Exception:
+        pass
+    try:
+        cfg['min_gap'] = max(0.0, float(cfg['min_gap']))
+        cfg['max_gap'] = max(cfg['min_gap'], float(cfg['max_gap']))
+        cfg['burst'] = int(cfg['burst'])
+        cfg['burst_rest_min'] = max(0.0, float(cfg['burst_rest_min']))
+        cfg['burst_rest_max'] = max(cfg['burst_rest_min'], float(cfg['burst_rest_max']))
+        cfg['enabled'] = bool(cfg['enabled'])
+    except Exception:
+        cfg = dict(_DEFAULT_PACING)
+    return cfg
+
+
+def _pace_before_deliver(progress):
+
+    import random
+    cfg = _pacing_config()
+    if not cfg.get('enabled') or not isinstance(progress, dict):
+        return 0.0
+    pace = progress.get('deliver_pace')
+    if not isinstance(pace, dict):
+        return 0.0
+    rest = 0.0
+    try:
+        last_ts = float(pace.get('last_ts') or 0)
+        burst_cnt = int(pace.get('burst_count') or 0)
+        gap = random.uniform(cfg['min_gap'], cfg['max_gap'])
+        if last_ts > 0:
+            idle = time.time() - last_ts
+            if idle < gap:
+                rest = round(gap - idle, 2)
+        if cfg['burst'] > 0 and burst_cnt > 0 and burst_cnt % cfg['burst'] == 0:
+            rest += round(random.uniform(cfg['burst_rest_min'], cfg['burst_rest_max']), 2)
+        if rest > 0:
+            idle_shown = max(0.0, time.time() - last_ts) if last_ts else 0.0
+            print(f"[串行] 节奏: 距上次投递 {idle_shown:.1f}s，补休 {rest:.1f}s"
+                  f"（已连投 {burst_cnt} 份）")
+            time.sleep(rest)
+    except Exception as e:
+        print(f"[串行] WARN 节奏控制异常(已跳过): {e}")
+        return 0.0
+    return rest
+
+
+def _pace_after_deliver(progress, status):
+
+    if not isinstance(progress, dict):
+        return
+    try:
+        if not _pacing_config().get('enabled'):
+            return
+        pace = progress.get('deliver_pace')
+        if not isinstance(pace, dict):
+            pace = {}
+        pace['last_ts'] = time.time()
+        if status == 'success':
+            pace['burst_count'] = int(pace.get('burst_count') or 0) + 1
+        progress['deliver_pace'] = pace
+    except Exception:
+        pass
+
+
+def _classify_evidence(detail):
+
+
+
+
+
+
+
+
+    _d = str(detail or '')
+
+
+
+
+    if '留在此页已点击' in _d:
+        return 'strong'
+    if '弱证据' in _d:
+        return 'weak'
+
+
+    if '继续沟通' in _d or '已发送招呼' in _d:
+        return 'strong'
+    if '(全页)' in _d:
+        return 'weak'
+    if '无弹窗证据' in _d:
+        return 'none'
+    return 'none'
+
+
+def _empty_serial_progress():
+
     return {
         "current_index": 0,
         "total": 0,
@@ -154,12 +358,49 @@ def load_serial_progress():
         "target_met": False,
         "consecutive_unknown_count": 0,
         "consecutive_comm_count": 0,
+        "weak_evidence_count": 0,
         "stop_reason": "",
         "stop_label": "",
         "stop_detail": "",
         "stop_manual": False,
         "stop_at": "",
     }
+
+
+def _load_serial_progress_checked():
+
+
+
+
+
+
+    data = atomic_load_json(SERIAL_PROGRESS, default=None, label="serial_progress")
+    if isinstance(data, dict):
+        return data, False
+    if not os.path.exists(SERIAL_PROGRESS):
+        return _empty_serial_progress(), False
+
+    raw = ""
+    try:
+        with open(SERIAL_PROGRESS, "r", encoding="utf-8-sig", errors="replace") as f:
+            raw = f.read().strip()
+    except OSError:
+        raw = ""
+    return _empty_serial_progress(), raw != "null"
+
+
+def load_serial_progress():
+
+
+
+
+
+
+
+    data = atomic_load_json(SERIAL_PROGRESS, default=None, label="serial_progress")
+    if isinstance(data, dict):
+        return data
+    return _empty_serial_progress()
 
 
 
@@ -226,7 +467,191 @@ def invalidate_delivered_cache():
 
 def save_serial_progress(progress):
 
+
+
+
+
+
+
     atomic_dump_json(SERIAL_PROGRESS, progress)
+    try:
+        from scripts import stats_core as _sc_sync
+        _sc_sync.save_unified(_sc_sync.compute())
+    except Exception:
+        pass
+
+
+
+
+
+def load_recent_results():
+
+    try:
+        data = atomic_load_json(RECENT_RESULTS, default=[], label="recent_results")
+    except Exception:
+        return []
+    if isinstance(data, dict):
+        data = data.get('results') or []
+    return data if isinstance(data, list) else []
+
+
+READ_LOG = os.path.join(WORK_DIR, "read_log.json")
+
+
+def _log_read_index(index, job_id=None):
+
+
+
+
+    try:
+        data = []
+        if os.path.exists(READ_LOG):
+            try:
+                with open(READ_LOG, "r", encoding="utf-8") as f:
+                    data = json.load(f) or []
+            except Exception:
+                data = []
+        try:
+            data = [d for d in data if str(d.get("index")) != str(index)]
+        except Exception:
+            data = []
+        data.append({"index": int(index), "jobId": job_id,
+                     "at": time.strftime("%Y-%m-%d %H:%M:%S")})
+        atomic_dump_json(READ_LOG, data, indent=2)
+    except Exception:
+        pass
+
+
+def _reset_read_log():
+    try:
+        atomic_dump_json(READ_LOG, [], indent=2)
+    except Exception:
+        pass
+
+
+def _pending_decided_indices():
+
+    try:
+        data = json.load(open(READ_LOG, encoding="utf-8")) or []
+    except Exception:
+        data = []
+    try:
+        sp = load_serial_progress() or {}
+        done = set()
+        for r in (sp.get("results") or []):
+            try:
+                done.add(int(r.get("index")))
+            except Exception:
+                pass
+    except Exception:
+        done = set()
+    out = []
+    try:
+        data = sorted(data, key=lambda x: str(x.get("at") or ""), reverse=True)
+    except Exception:
+        pass
+    for d in data:
+        try:
+            i = int(d.get("index"))
+        except Exception:
+            continue
+        if i not in done and i not in out:
+            out.append(i)
+    return out
+
+
+def _append_recent_result(entry):
+
+    if not isinstance(entry, dict):
+        return
+    try:
+        items = load_recent_results()
+        rec = dict(entry)
+
+
+
+        if not rec.get('keyword'):
+            try:
+                rec['keyword'] = (load_page_state() or {}).get('current_keyword', '') or ''
+            except Exception:
+                rec['keyword'] = ''
+        rec['recorded_at'] = time.strftime('%Y-%m-%d %H:%M:%S')
+        items.append(rec)
+        if len(items) > RECENT_RESULTS_KEEP:
+            items = items[-RECENT_RESULTS_KEEP:]
+        atomic_dump_json(RECENT_RESULTS, items, indent=2)
+    except Exception as e:
+        print(f"[串行] 警告: 最近结果留档失败 {e}")
+
+
+def _recent_result_rows(fallback_results=None, limit=10):
+
+
+
+
+
+    items = load_recent_results()
+    if not items:
+        items = list(fallback_results or [])
+    if not items:
+        return [], 0
+    lines = []
+    for r in items[-limit:]:
+        icon = '✓' if r.get('deliver_status') == 'success' else '✗' if r.get('decision') == 'REJECT' else '?'
+        _lvl = r.get('evidence_level') or ''
+        _ts = str(r.get('recorded_at') or '')
+        _kw = str(r.get('keyword') or '').strip()
+        lines.append(f"  {icon} [{r.get('index', '')}] {str(r.get('title') or '')[:25]} → "
+                     f"{r.get('decision', '')} ({r.get('deliver_status', '')})"
+                     + (f" @{_kw[:8]}" if _kw else "")
+                     + (f" 佐证:{_lvl}" if _lvl else "")
+                     + (f"  {_ts[5:16]}" if _ts else ""))
+    return lines, len(items)
+
+
+def _read_json_file(path, label, log_tag="[决策]"):
+
+
+
+
+
+
+    if not path:
+        return ''
+    try:
+        with open(path, "r", encoding="utf-8-sig") as _f:
+            raw = _f.read()
+        json.loads(raw)
+        return raw
+    except Exception as _e:
+        print(f"{log_tag} ⚠ {label} 文件不可用({path}): {_e}")
+        return ""
+
+
+def _next_pending_index(jobs, processed):
+
+
+
+
+
+
+    total = len(jobs or [])
+    done = set()
+    for x in (processed or []):
+        try:
+            done.add(int(x))
+        except (TypeError, ValueError):
+            continue
+    for i in range(1, total + 1):
+        if i in done:
+            continue
+
+
+
+        if (jobs[i - 1] or {}).get('skip'):
+            continue
+        return i
+    return None
 
 
 
@@ -316,10 +741,11 @@ def ack_stop(note=''):
 
 def load_jobs():
 
-    if not os.path.exists(JD_TO_READ):
-        return []
-    with open(JD_TO_READ, 'r', encoding='utf-8') as f:
-        jobs = json.load(f)
+
+
+
+
+    jobs = atomic_load_json(JD_TO_READ, default=None, label="jd_to_read")
 
     if isinstance(jobs, dict):
         jobs = jobs.get('jobs') or jobs.get('data') or []
@@ -335,6 +761,21 @@ def load_jobs():
 
 
 
+
+def _eff_target():
+
+
+
+
+
+
+    try:
+        from scripts.profile_loader import effective_daily_target as _edt
+        return int(_edt(DAILY_TARGET))
+    except Exception:
+        return int(DAILY_TARGET)
+
+
 def step_init(city_code=_PROFILE_CITY):
 
 
@@ -346,8 +787,16 @@ def step_init(city_code=_PROFILE_CITY):
     print("[初始化] ═══ v5.0 三层循环投递系统启动 ═══")
 
 
+    print(f"[初始化] 工作目录: {WORK_DIR}（来源: {WORK_DIR_SOURCE}）")
+    _cf_ok, _cf_errs = selfcheck_configs()
+    if not _cf_ok:
+        print("[初始化] ⛔ 配置自检未通过，已停止。按上面的文件名与行列号修好后再 init。")
+        return False
+
     snap = ent.gate_at_start()
     print(f"[授权] {snap['title']} | 适配数据 {snap['plan_version'] or '未加载'}（{snap['plan_source']}）")
+    for _line in _runtime_params_lines():
+        print(f"[运行参数] {_line}")
     if not snap["allowed"]:
         print(f"[授权] {snap['detail']}")
         print("[授权] 拿到码后执行: python scripts/entitlement.py --activate <CODE>")
@@ -365,7 +814,10 @@ def step_init(city_code=_PROFILE_CITY):
 
 
 
-    _tab_ok, _tid, _tloc, _terr = ensure_active_tab_ex(expect_url="", cleanup=True)
+
+
+    _tab_ok, _tid, _tloc, _terr = ensure_active_tab_ex(expect_url="", cleanup=True,
+                                                       record_target=False)
     if not _tab_ok:
         print(f"[初始化] ERROR: 标签页校验失败 - {_terr}")
         return False
@@ -406,18 +858,29 @@ def step_init(city_code=_PROFILE_CITY):
 
 
 
-    set_target_tab(current_url())
-
 
     print(f"\n[初始化] ★ 推荐页已就绪")
-    print(f"[初始化] ★ 投递目标: {DAILY_TARGET} 份")
+
+
+    try:
+        from scripts.profile_loader import effective_daily_target as _edt
+        _tgt_show = _edt(DAILY_TARGET)
+    except Exception:
+        _tgt_show = DAILY_TARGET
+    if _tgt_show != DAILY_TARGET:
+        print(f"[初始化] ★ 投递目标: {_tgt_show} 份"
+              f"（基础 {DAILY_TARGET} + 今日临时 {_tgt_show - DAILY_TARGET:+d}）")
+    else:
+        print(f"[初始化] ★ 投递目标: {DAILY_TARGET} 份")
     print(f"[初始化] ★ 下一步: python serial_loop.py --step next-batch")
     print(f"[初始化] ★ 然后AI对本批岗位做语义初筛，逐条 --step read/decide")
+
+    _reset_read_log()
 
     return True
 
 
-def step_evolve(city_code=_PROFILE_CITY):
+def step_evolve(city_code=_PROFILE_CITY, force=False):
 
 
 
@@ -428,25 +891,61 @@ def step_evolve(city_code=_PROFILE_CITY):
 
 
 
-    print("[进化] ═══ 外层循环: 页面穷尽，开始关键词进化 ═══")
 
 
     target_check = check_delivery_target(PROGRESS_FILE)
     if target_check["target_met"]:
-        print(f"[进化] ★ 投递目标 {DAILY_TARGET} 份已达标！无需继续搜索")
+        print(f"[进化] ★ 今日投递目标 {_eff_target()} 份已达成！无需继续搜索")
 
         print(f"[进化] ★ 自动生成投递汇总...")
         step_finish()
         return True
 
 
+    _es = get_state() or {}
+    _scrolls = int(_es.get("total_scrolls", 0) or 0)
+    _extracted = int(_es.get("total_extracted", 0) or 0)
+    _cards = int(_es.get("total_cards", 0) or 0)
+    _left = max(0, MAX_TOTAL_SCROLLS - _scrolls)
+
+
+
+    _streak_n, _streak_kw = _streak_load()
+    _streak_ok = _streak_n >= 2
+    if not is_exhausted() and _streak_ok and not force:
+        print(f"\n[进化] ✓ 连续 {_streak_n} 批滚动无新增（关键词: {_streak_kw or '当前词'}），"
+              f"认定本关键词已挖尽，放行换词")
+        _expired_note = True
+    else:
+        _expired_note = False
+    if not is_exhausted() and not _expired_note:
+        print(f"\n[进化] ⛔ 拒绝进入关键词进化: 当前页面尚未穷尽")
+        print(f"[进化]   滚动进度: 已滑 {_scrolls}/{MAX_TOTAL_SCROLLS} 次（还可滑 {_left} 次）")
+        print(f"[进化]   已提取岗位: {_extracted} 条 | 页面卡片: {_cards} 条")
+        if not force:
+            print(f"[进化] ★ 铁律: 推荐页必须先滑到底（命中底部标记 / 连续 {STABLE_THRESHOLD} 次无新增），才允许换关键词。")
+            print(f"[进化]   提前换词会让推荐池大量岗位没被读到，投递命中率会明显下降。")
+            print(f"[进化] ★ 下一步继续同一页: python serial_loop.py --step next-batch")
+            print(f"[进化]   确需强行跳词（调试用）: 上面命令换成 --step evolve --force")
+            return False
+        print(f"[进化] ⚠ 已用 --force 跳过穷尽门禁，请自行承担低命中风险")
+    elif _expired_note:
+        pass
+    else:
+        print(f"[进化] ✓ 页面已穷尽: {_es.get('exhaust_reason') or '?'}"
+              f"（滚动 {_scrolls} 次，提取 {_extracted} 条）")
+
+
+    print("[进化] ═══ 外层循环: 页面已穷尽，开始关键词进化 ═══")
     print(f"\n[进化] 步骤1: 评估当前页面投递结果")
     eval_result = evaluate_page_results()
 
     print(f"\n[进化] 评估结果:")
     print(f"  本页面投递: {eval_result['page_delivered']} 份")
     print(f"  累计投递: {eval_result['total_delivered']} 份")
-    print(f"  目标: {DAILY_TARGET} 份 (还差 {target_check['remaining']})")
+
+    print(f"  今日投递: {target_check.get('today_count', 0)} 份"
+          f" (今日还差 {target_check['remaining']} / 日目标 {DAILY_TARGET} 份)")
     print(f"  行业分布: {eval_result['industry_distribution']}")
     print(f"  高频标题词: {eval_result['title_keywords']}")
 
@@ -479,6 +978,7 @@ def step_navigate_search(keyword, city_code=_PROFILE_CITY):
 
 
     print(f"[搜索] ═══ 导航到搜索结果页: {keyword} ═══")
+    _streak_reset()
 
     if not health_check():
         print("[搜索] ERROR: WebBridge 不可达")
@@ -492,7 +992,6 @@ def step_navigate_search(keyword, city_code=_PROFILE_CITY):
         return False
 
 
-    set_target_tab(current_url())
 
 
     mark_keyword_tried(clean_kw)
@@ -518,6 +1017,15 @@ def step_navigate_search(keyword, city_code=_PROFILE_CITY):
 
 
     reset_state()
+
+
+
+    try:
+        if os.path.exists(PAGE_WINDOW):
+            os.remove(PAGE_WINDOW)
+            print(f"[搜索] 已作废旧页面对齐窗口: {os.path.basename(PAGE_WINDOW)}")
+    except Exception as _e:
+        print(f"[搜索] ⚠ 作废旧窗口失败: {_e}")
 
     print(f"\n[搜索] ★ 搜索结果页已就绪")
     print(f"[搜索] ★ 页面类型: 搜索页")
@@ -557,7 +1065,7 @@ def build_page_window(total_cards=None):
     cache = []
     if os.path.exists(SURFACE_CACHE):
         try:
-            with open(SURFACE_CACHE, "r", encoding="utf-8") as f:
+            with open(SURFACE_CACHE, "r", encoding="utf-8-sig") as f:
                 cache = json.load(f) or []
         except Exception:
             cache = []
@@ -608,16 +1116,59 @@ def build_page_window(total_cards=None):
             "city": j.get("city", ""),
         })
 
+    _w_type, _w_kw = _window_page_tag()
     window = {
         "total_cards": len(jobs),
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+
+        "page_type": _w_type,
+        "keyword": _w_kw,
+        "first_job_id": jobs[0]["jobId"] if jobs else "",
         "jobs": jobs,
     }
     atomic_dump_json(PAGE_WINDOW, window, indent=2)
     return window
 
 
+
+
+
+
+EMPTY_STREAK_FILE = os.path.join(WORK_DIR, "no_new_streak.json")
+
+
+def _streak_load():
+
+    try:
+        data = atomic_load_json(EMPTY_STREAK_FILE, default={}, label="no_new_streak") or {}
+        return int(data.get("streak") or 0), str(data.get("keyword") or "")
+    except Exception:
+        return 0, ""
+
+
+def _streak_bump(keyword=""):
+    n, _kw = _streak_load()
+    n += 1
+    try:
+        atomic_dump_json(EMPTY_STREAK_FILE,
+                         {"streak": n, "keyword": keyword or _kw,
+                          "at": time.strftime('%Y-%m-%d %H:%M:%S')}, indent=2)
+    except Exception:
+        pass
+    return n
+
+
+def _streak_reset():
+    try:
+        if os.path.exists(EMPTY_STREAK_FILE):
+            os.remove(EMPTY_STREAK_FILE)
+    except Exception:
+        pass
+
+
 def step_next_batch():
+
+
 
 
 
@@ -629,19 +1180,43 @@ def step_next_batch():
         print("ERROR: WebBridge 不可达")
         return False
 
+
+    _tab_ok, _tab_reason = ensure_target_tab_or_halt()
+    if not _tab_ok:
+        print(f"[分批] ⚠ tab 一致性校验失败, 原因码: {_tab_reason}")
+        print("[分批] ★ 当前活动页不是本轮登记的目标页, 为避免读错岗位已停止。")
+        return False
+
     if is_exhausted():
         state = get_state()
+        _s = int(state.get('total_scrolls', 0) or 0)
         print(f"[分批] ★ 当前页面已穷尽: {state.get('exhaust_reason', '?')}")
+        print(f"[分批] 滚动进度: 已滑 {_s}/{MAX_TOTAL_SCROLLS} 次")
         print(f"[分批] 累计提取 {state.get('total_extracted', 0)} 条")
         print(f"[分批] ★ 进入外层循环: python serial_loop.py --step evolve")
         return False
 
     result = scroll_next_batch(cache_file=SURFACE_CACHE)
 
+
+
+
+    if result.get("error") == "no_cards":
+        print("\n[分批] ⛔ 页面上没有任何岗位卡片（疑似未加载完成或掉登录），本次不做任何变更")
+        print("[分批]    请确认浏览器已打开 BOSS 推荐/搜索页且已登录，再重跑 --step next-batch")
+        return False
+
     if result["new_count"] > 0:
+        _streak_reset()
         print(f"\n[分批] ═══ 第{result['batch_num']}批加载完成 ═══")
         print(f"[分批] 新增: {result['new_count']} 条 | 累计提取: {result['total_extracted']} 条")
         print(f"[分批] 页面总卡片: {result['total_cards']} 条 | 穷尽: {result['exhausted']}")
+        _ps = get_state() or {}
+        _sc = int(_ps.get('total_scrolls', 0) or 0)
+        print(f"[分批] 滚动进度: 已滑 {_sc}/{MAX_TOTAL_SCROLLS} 次"
+              f"（还可滑 {max(0, MAX_TOTAL_SCROLLS - _sc)} 次）")
+        if not result.get("exhausted"):
+            print(f"[分批] ⚠ 未穷尽: 处理完本批后必须继续 --step next-batch，不要提前 --step evolve")
 
         page_state = load_page_state()
         page_type = page_state.get('page_type', 'recommend')
@@ -671,10 +1246,135 @@ def step_next_batch():
         save_serial_progress(progress)
     else:
         print(f"[分批] 本批无新岗位")
+        _ps_now = get_state() or {}
+        _left_now = max(0, MAX_TOTAL_SCROLLS - int(_ps_now.get('total_scrolls', 0) or 0))
+        _kw_now = (load_page_state() or {}).get('current_keyword', '')
+        _streak_n = 0
+        if not result["exhausted"]:
+            _streak_n = _streak_bump(_kw_now)
         if result["exhausted"]:
-            print(f"[分批] ★ 页面已穷尽，进入外层循环: python serial_loop.py --step evolve")
+            print(f"[分批] ★ 页面已穷尽：本关键词已挖到底，下一步只有一条命令——")
+            print(f"[分批]     python serial_loop.py --step evolve")
+            print(f"[分批] ★ 不要再执行 next-batch（页面到底，重复调用只会空转）")
+        elif _streak_n >= 2:
+            print(f"[分批] ★ 连续 {_streak_n} 批无新增：本关键词实际已挖尽（页面还没报穷尽）")
+            print(f"[分批] ★ 下一步: python serial_loop.py --step evolve（门禁已放行，不要继续滚动）")
+        else:
+            print(f"[分批] 页面尚未到底（还可滑 {_left_now} 次）: 继续 python serial_loop.py --step next-batch")
+            print(f"[分批] ★ 连续 2 批无新增即可直接 --step evolve，不必滚到极限")
+
+
+        try:
+            from scripts.recommend_loader import probe_pager
+            _pg = probe_pager() or {}
+            _ps = get_state() or {}
+            if _pg.get("has_pager"):
+                print(f"[分批] 覆盖诊断: 检测到分页器 第{_pg.get('cur') or '?'}/"
+                      f"{_pg.get('total') or '?'}页, 下一页可用={_pg.get('has_next')}")
+            else:
+                print(f"[分批] 覆盖诊断: 本页无分页器（BOSS 搜索结果单页固定 15 条），"
+                      f"该关键词可投岗位已全部抓取")
+            print(f"[分批] 覆盖诊断: 本关键词已提取 {_ps.get('total_extracted', 0)} 条、"
+                  f"滚动 {_ps.get('total_scrolls', 0)} 次；要扩大覆盖请换/加关键词，"
+                  f"而不是重复 next-batch")
+        except Exception as _e:
+            print(f"[分批] 覆盖诊断跳过({_e})")
 
     return result["new_count"] > 0
+
+
+def audit_queue_skips(rejects, audit_dir=None):
+
+
+
+
+
+
+
+
+
+    audit_dir = audit_dir or WORK_DIR
+    audited, no_id = 0, 0
+    for it in rejects or []:
+        jid = str(it.get("jobId") or "").strip()
+        if not jid:
+            no_id += 1
+            continue
+        try:
+            if decision_schema.audit_rule_decision(
+                    audit_dir, jid, "REJECT", it.get("rule_reason") or "",
+                    kind="queue_skip",
+                    job_meta={"index": it.get("page_index", ""),
+                              "title": it.get("title", ""),
+                              "company": it.get("company", "")}):
+                audited += 1
+        except Exception as e:
+            print(f"[队列] ⚠ 规则排除审计写入失败({it.get('page_index')}): {e}")
+    return audited, no_id
+
+
+def _seen_job_ids():
+
+
+
+
+
+
+
+    seen = set()
+
+    def _add(val):
+        v = str(val or '').strip()
+        if v:
+            seen.add(v)
+
+    try:
+        prog = load_serial_progress() or {}
+        for r in prog.get('results', []) or []:
+            if isinstance(r, dict):
+                _add(r.get('jobId') or r.get('job_id'))
+    except Exception:
+        pass
+    try:
+        data = atomic_load_json(PROGRESS_FILE, default={}) or {}
+        if isinstance(data, dict):
+            for key in ('delivered', 'failed'):
+                for it in data.get(key, []) or []:
+                    if isinstance(it, dict):
+                        _add(it.get('jobId') or it.get('job_id'))
+    except Exception:
+        pass
+
+
+
+    try:
+        _uni_path = os.path.join(WORK_DIR, stats_core.UNIFIED_FILE)
+        _uni = atomic_load_json(_uni_path, default=None, label="delivery_unified")
+        if isinstance(_uni, dict):
+            for it in _uni.get('delivered') or []:
+                if isinstance(it, dict):
+                    _add(it.get('jobId') or it.get('job_id'))
+        elif os.path.exists(_uni_path):
+            print("[队列] ⚠ 统一台账读取失败，跨批去重可能不全: %s" % _uni_path)
+    except Exception as e:
+        print("[队列] ⚠ 统一台账读取异常，跨批去重可能不全: %s" % e)
+    try:
+        path = os.path.join(WORK_DIR, 'decision_audit.jsonl')
+        if os.path.exists(path):
+            with open(path, 'r', encoding='utf-8-sig') as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except Exception:
+                        continue
+                    if isinstance(row, dict):
+                        _add(row.get('jobId'))
+    except Exception:
+        pass
+    return seen
 
 
 def step_build_queue(limit=0):
@@ -687,13 +1387,29 @@ def step_build_queue(limit=0):
 
 
 
+    _tab_ok, _tab_reason = ensure_target_tab_or_halt()
+    if not _tab_ok:
+        print(f"[队列] ⚠ tab 一致性校验失败, 原因码: {_tab_reason}")
+        print("[队列] ★ 当前活动页不是本轮登记的目标页, 为避免读错岗位已停止。")
+        return False
+
     window = None
     if os.path.exists(PAGE_WINDOW):
         try:
-            with open(PAGE_WINDOW, "r", encoding="utf-8") as f:
+            with open(PAGE_WINDOW, "r", encoding="utf-8-sig") as f:
                 window = json.load(f)
         except Exception:
             window = None
+
+
+
+    if window and window.get("jobs"):
+        _ok, _why = _window_matches_page(window)
+        if not _ok:
+            print(f"[队列] ⚠ 磁盘窗口已失效: {_why}")
+            print("[队列] ★ 自动重建对齐窗口（无需再手工删 page_window.json）")
+            window = None
+
     if not window or not window.get("jobs"):
         window = build_page_window()
     if not window or not window.get("jobs"):
@@ -702,7 +1418,9 @@ def step_build_queue(limit=0):
         return False
 
     queue, stats = [], {"PASS": 0, "REVIEW": 0, "REJECT": 0}
-    rejects, reviews = [], []
+    rejects, reviews, passes = [], [], []
+    seen_ids = _seen_job_ids()
+    dups = []
     for j in window["jobs"]:
         r = job_filter.rule_screen(j)
         stats[r["verdict"]] = stats.get(r["verdict"], 0) + 1
@@ -712,19 +1430,77 @@ def step_build_queue(limit=0):
         item["rule_reason"] = r["reason"]
         item["rule_name"] = r["rule"]
         item["skip"] = (r["verdict"] == "REJECT")
+
+        _jid = str(item.get("jobId") or "").strip()
+        if _jid and _jid in seen_ids and not item["skip"]:
+            item["skip"] = True
+            item["rule_verdict"] = "REJECT"
+            item["rule_reason"] = "已处理过（跨批去重）"
+            item["rule_name"] = "dedup"
+            stats[r["verdict"]] = max(0, stats.get(r["verdict"], 0) - 1)
+            stats["REJECT"] = stats.get("REJECT", 0) + 1
+            dups.append(item)
         queue.append(item)
-        if r["verdict"] == "REJECT":
-            rejects.append(item)
+        if item["skip"]:
+            if item["rule_name"] != "dedup":
+                rejects.append(item)
         elif r["verdict"] == "REVIEW":
             reviews.append(item)
+        elif r["verdict"] == "PASS":
+            passes.append(item)
 
     if limit and limit > 0:
         queue = queue[:limit]
 
     atomic_dump_json(JD_TO_READ, queue, indent=2)
 
+
+    _audited, _no_id = audit_queue_skips(rejects)
+    if rejects:
+        print(f"[队列] 规则排除已记审计: 新增 {_audited} / 共 {len(rejects)} 条"
+              + (f"（{_no_id} 条缺 jobId 无法回指）" if _no_id else ""))
+
     print(f"\n[队列] 页面对齐队列已生成: {len(queue)} 条（与页面卡片等长同序）")
     print(f"[队列] 规则层结果: PASS {stats['PASS']} | REVIEW {stats['REVIEW']} | REJECT {stats['REJECT']}")
+
+
+
+    try:
+        _deliverable = len([q for q in queue if not q.get("skip")])
+        _total_n = len(queue)
+        _kw_now = (load_page_state() or {}).get("current_keyword", "") or ""
+        try:
+            from scripts.keyword_evolver import record_keyword_yield as _rky
+            _rky(_kw_now, _total_n, _deliverable)
+        except Exception as _e:
+            print(f"[队列] 产出比记录跳过({_e})")
+        _ratio = (_deliverable / float(_total_n)) if _total_n else 0.0
+        print(f"[队列] 关键词产出比: 可投 {_deliverable}/{_total_n} 条（{_ratio * 100:.0f}%）"
+              + (f" | 词: {_kw_now}" if _kw_now else ""))
+        if _total_n and _deliverable == 0:
+            if is_exhausted():
+                print("[队列] ★ 本关键词零可投且页面已穷尽: 不要再逐条 read，直接 --step evolve 换词")
+            else:
+                print("[队列] ★ 本关键词零可投: 不要再逐条 read（只会一条条撞规则排除）")
+                print("[队列]   本页还没滑到底，先 --step next-batch 加载完再 --step evolve；未穷尽时 evolve 会被门禁拒")
+        elif _total_n and _ratio < 0.15:
+
+
+
+            if is_exhausted():
+                print("[队列] ★ 产出比偏低（<15%）且本页已穷尽: 本批投完直接 --step evolve 换词")
+            else:
+                print("[队列] ★ 产出比偏低（<15%）: 本页还没滑到底，先 --step next-batch 继续加载，"
+                      "穷尽后再 --step evolve（未穷尽时 evolve 会被门禁拒）")
+    except Exception as _e:
+        print(f"[队列] 产出比统计异常(不影响主流程): {_e}")
+
+    if dups:
+        print(f"[队列] 跨批去重: {len(dups)} 条岗位此前已处理过，已标 skip 跳过（不重复计数）")
+        for it in dups[:8]:
+            print(f"  [{it.get('page_index', 0):>3}] {str(it.get('title', ''))[:24]:<24} 已处理过")
+        if len(dups) > 8:
+            print(f"  ... 共 {len(dups)} 条")
     print(f"[队列] ★ 索引 N 已锁定为页面第 N 张卡片，逐条 read 期间禁止再调 next-batch")
 
     if rejects:
@@ -741,7 +1517,21 @@ def step_build_queue(limit=0):
         if len(reviews) > 15:
             print(f"  ... 共 {len(reviews)} 条")
 
-    print(f"\n[队列] ★ 下一步: python serial_loop.py --step read --index 1")
+    if passes:
+        print(f"\n[队列] 规则命中核心方向（PASS，优先 read）:")
+        for it in passes[:15]:
+            print(f"  [{it['page_index']:>3}] {it['title'][:24]:<24} {it['industry'][:10]:<10} <- {it['rule_reason']}")
+        if len(passes) > 15:
+            print(f"  ... 共 {len(passes)} 条")
+
+
+
+    _cand = sorted([int(it["page_index"]) for it in (passes + reviews)], key=lambda x: x)
+    if _cand:
+        print(f"\n[队列] ★ 下一步: python serial_loop.py --step read --index {_cand[0]}"
+              f"（可投 {len(_cand)} 条: {','.join(str(i) for i in _cand[:15])}）")
+    else:
+        print(f"\n[队列] ⚠ 本页无候选，直接换关键词: python serial_loop.py --step evolve")
     return True
 
 
@@ -764,18 +1554,170 @@ def _dom_cards():
         return []
 
 
+def _window_page_tag():
+
+    try:
+        ps = load_page_state() or {}
+        return str(ps.get("page_type") or ""), str(ps.get("current_keyword") or "")
+    except Exception:
+        return "", ""
+
+
+def _window_matches_page(window):
+
+
+
+
+
+
+
+
+
+    if not window or not window.get("jobs"):
+        return False, "窗口为空"
+    cur_type, cur_kw = _window_page_tag()
+    win_type = str(window.get("page_type") or "")
+    win_kw = str(window.get("keyword") or "")
+    if win_type and cur_type and win_type != cur_type:
+        return False, f"页面类型已变化 {win_type}→{cur_type}"
+    if win_kw and win_kw != cur_kw:
+        return False, f"关键词已变化「{win_kw}」→「{cur_kw or '(空)'}」"
+    first_id = str((window["jobs"][0] or {}).get("jobId") or "")
+    dom = _dom_cards()
+    if dom:
+        dom_first = str((dom[0] or {}).get("jobId") or "")
+        if first_id and dom_first and first_id != dom_first:
+            return False, f"页面首卡不一致 {first_id}→{dom_first}"
+    return True, ""
+
+
 def _sync_queue_positions(jobs):
 
     try:
         atomic_dump_json(JD_TO_READ, jobs, indent=2)
+
+        _old_meta = {}
+        try:
+            if os.path.exists(PAGE_WINDOW):
+                with open(PAGE_WINDOW, "r", encoding="utf-8-sig") as _f:
+                    _old = json.load(_f) or {}
+                for _k in ("page_type", "keyword", "first_job_id"):
+                    if _old.get(_k):
+                        _old_meta[_k] = _old.get(_k)
+        except Exception:
+            _old_meta = {}
         win = {"total_cards": len(jobs),
                "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+               **_old_meta,
                "jobs": [{k: j.get(k, "") for k in
                          ("page_index", "jobId", "title", "salary", "company", "industry", "city")}
                         for j in jobs]}
         atomic_dump_json(PAGE_WINDOW, win, indent=2)
     except Exception as e:
         print(f"[对齐] 警告: 队列回写失败 {e}")
+
+
+
+
+
+
+_DEFAULT_TAB_SELF_HEAL = {"enabled": True}
+
+
+def _tab_self_heal_config():
+
+
+
+
+
+    cfg = dict(_DEFAULT_TAB_SELF_HEAL)
+    try:
+        from scripts.profile_loader import get_profile
+        prof = get_profile() or {}
+        sect = prof.get('tab_self_heal') if isinstance(prof, dict) else None
+        if isinstance(sect, dict) and sect.get('enabled') is not None:
+            cfg['enabled'] = bool(sect.get('enabled'))
+    except Exception:
+        pass
+    return cfg
+
+
+def _rebind_target_tab(target, session=SESSION):
+
+
+
+
+    try:
+        from scripts.webbridge_client import (list_zhipin_tabs, _tab_url,
+                                              api as _api, navigate as _nav)
+    except Exception:
+        return ""
+
+    try:
+        for t in (list_zhipin_tabs(session) or []):
+            if same_page(_tab_url(t), target):
+                try:
+                    _api("find_tab", {"url": _tab_url(t)}, session=session, timeout=5)
+                except Exception:
+                    pass
+                time.sleep(0.8)
+                loc = current_url(session)
+                if same_page(loc, target):
+                    return loc
+    except Exception:
+        pass
+
+    try:
+        r = _nav(target, wait_range=(5, 7), session=session)
+        if isinstance(r, dict) and r.get("ok"):
+            time.sleep(1.0)
+            loc = current_url(session)
+            if same_page(loc, target):
+                return loc
+    except Exception:
+        pass
+    return ""
+
+
+def ensure_target_tab_or_halt(session=SESSION):
+
+
+
+
+
+    target = get_target_tab(session)
+    if not target:
+        return True, ""
+    cur = current_url(session)
+    if same_page(cur, target):
+        return True, ""
+
+
+
+    if _tab_self_heal_config().get('enabled'):
+        _healed = _rebind_target_tab(target, session=session)
+        if _healed:
+            print(f"[分批] ⚠ 活动页漂移(tab_drift)，已自愈回目标页: {_healed}")
+            return True, ""
+
+    try:
+        ok_tab, _tid, url2, _detail = ensure_active_tab_ex(
+            session=session, expect_url=target, cleanup=True, record_target=False)
+        if ok_tab and same_page(url2, target):
+            print("[分批] ⚠ 检测到多余 BOSS 标签页, 已清理并切回本轮目标页")
+            return True, ""
+    except Exception:
+        pass
+
+
+    try:
+        _now = get_target_tab(session)
+        if _now and not same_page(_now, target):
+            set_target_tab(target, session=session, record_target=True)
+            print(f"[分批] ⚠ 台账目标页曾被改写到 {_now}，已还原为 {target}")
+    except Exception:
+        pass
+    return False, "tab_drift"
 
 
 def align_queue_index(jobs, index):
@@ -826,6 +1768,13 @@ def step_read(index):
 
 
 
+
+    _tab_ok, _tab_reason = ensure_target_tab_or_halt()
+    if not _tab_ok:
+        print(f"[串行] ⚠ tab 一致性校验失败, 原因码: {_tab_reason}")
+        print("[串行] ★ 当前活动页不是本轮登记的目标页, 为避免读错岗位已停止。")
+        return False
+
     jobs = load_jobs()
     if not jobs:
         print("ERROR: jd_to_read.json 为空或不存在")
@@ -851,12 +1800,25 @@ def step_read(index):
     if _align_note:
         print(f"[对齐] {_align_note}")
     if not _align_ok:
-        atomic_dump_json(DECISION_FILE, {'decision': 'REJECT', 'reason': '岗位已不在当前页面（漂移失联），跳过不猜测'}, indent=2)
+        atomic_dump_json(DECISION_FILE, {'decision': 'REJECT', 'reason': '岗位已不在当前页面（漂移失联），跳过不猜测',
+                       'auto_reject': {'kind': 'drift', 'reason': '岗位已不在当前页面（漂移失联），跳过不猜测'}}, indent=2)
         _pg = load_serial_progress()
         _pg['current_index'] = index
         _pg['total'] = len(jobs)
         save_serial_progress(_pg)
         print("★ 已自动写入 decision.json = REJECT（岗位失联）")
+
+
+        try:
+            _pg = load_serial_progress()
+            _streak = int(_pg.get('drift_streak', 0) or 0) + 1
+            _pg['drift_streak'] = _streak
+            save_serial_progress(_pg)
+        except Exception:
+            _streak = 1
+        if _streak >= 3:
+            print(f"[对齐] ⚠ 已连续 {_streak} 条失联，当前页面与队列已整体错位")
+            print("[对齐] ★ 处置: 重新执行 python serial_loop.py --step next-batch && --step build-queue 重建队列")
         print(f"★ 下一步: python serial_loop.py --step decide --index {index}")
         return True
     jid = job.get('jobId', '')
@@ -868,7 +1830,8 @@ def step_read(index):
 
     if jid and jid in _delivered_ids():
         print(f"[串行] 已投递过，跳过重复投递: {title} | {company}")
-        atomic_dump_json(DECISION_FILE, {'decision': 'REJECT', 'reason': '重复投递拦截: 该 jobId 已在累计台账中投递成功'}, indent=2)
+        atomic_dump_json(DECISION_FILE, {'decision': 'REJECT', 'reason': '重复投递拦截: 该 jobId 已在累计台账中投递成功',
+                       'auto_reject': {'kind': 'dup', 'reason': '重复投递拦截: 该 jobId 已在累计台账中投递成功'}}, indent=2)
         _pg = load_serial_progress()
         _pg['current_index'] = index
         _pg['total'] = len(jobs)
@@ -882,7 +1845,8 @@ def step_read(index):
         _why = job.get('rule_reason') or '规则层硬排除'
         print(f"[串行] 规则排除，跳过读取: {title} | {company}")
         print(f"[串行] 排除理由: {_why}")
-        atomic_dump_json(DECISION_FILE, {'decision': 'REJECT', 'reason': f'规则排除: {_why}'}, indent=2)
+        atomic_dump_json(DECISION_FILE, {'decision': 'REJECT', 'reason': f'规则排除: {_why}',
+                       'auto_reject': {'kind': 'rule_skip', 'reason': f'规则排除: {_why}'}}, indent=2)
         _pg = load_serial_progress()
         _pg['current_index'] = index
         _pg['total'] = len(jobs)
@@ -906,7 +1870,14 @@ def step_read(index):
         print("[串行] ★ 查看状态: --step status；确需重建页面: 用户确认后 --step init")
         return False
 
-    result = read_jd_for_job(jid)
+    try:
+        result = read_jd_for_job(jid)
+    except RuntimeError as _plan_err:
+        print("[串行] ★ 环境阻塞：适配数据（plan）不可用，本条未读取，台账未变更。")
+        for _line in str(_plan_err).splitlines():
+            print(f"[串行]   {_line}")
+        print(f"[串行] ★ 补齐适配数据后重跑: python serial_loop.py --step read --index {index}")
+        return False
 
     if not result.get('ok'):
         print(f"[串行] JD读取失败: {result.get('detail', '')}")
@@ -924,7 +1895,44 @@ def step_read(index):
     jd_data = result.get('jd', {})
     jd_text = jd_data.get('jd_text', '')
 
-    atomic_dump_json(CURRENT_JD, { 'index': index, 'total': len(jobs), 'jobId': jid, 'title': title, 'company': company, 'salary': salary, 'page_order': page_order, 'jd_text': jd_text, 'jd_full': jd_data, 'surface_info': job, }, indent=2)
+
+
+    try:
+        from scripts.job_filter import remote_city_from_text as _rct, TARGET_CITY as _TC
+        _remote_city = _rct(jd_text, _TC)
+    except Exception:
+        _remote_city = ""
+    if _remote_city:
+        print(f"[串行] ⚠ 城市提示: JD 正文指向「{_remote_city}」办公，非目标城市「{_TC}」，请核对后再决定")
+
+    _full_company = _prefer_full_company(company, jd_data)
+    if _full_company and _full_company != company:
+        company = _full_company
+        try:
+            job['company'] = company
+            atomic_dump_json(JD_TO_READ, jobs)
+        except Exception:
+            pass
+
+    _jd_payload = { 'index': index, 'total': len(jobs), 'jobId': jid, 'title': title, 'company': company, 'salary': salary, 'page_order': page_order, 'jd_text': jd_text, 'jd_full': jd_data, 'surface_info': job, }
+    atomic_dump_json(CURRENT_JD, _jd_payload, indent=2)
+    _log_read_index(index, _jd_payload.get("jobId"))
+
+    try:
+        _pg = load_serial_progress()
+        if _pg.get('drift_streak'):
+            _pg['drift_streak'] = 0
+            save_serial_progress(_pg)
+    except Exception:
+        pass
+
+
+
+    try:
+        atomic_dump_json(os.path.join(WORK_DIR, "current_jd_{0}.json".format(index)),
+                         _jd_payload, indent=2)
+    except Exception:
+        pass
 
     print(f"[串行] JD已写入 current_jd.json (共{len(jd_text)}字)")
     print(f"[串行] ★ 等待AI阅读 current_jd.json 并给出决策")
@@ -942,7 +1950,125 @@ def step_read(index):
     return True
 
 
-def step_write_decision(decision, reason='', sub_json='', evidence_json='', sub_file='', evidence_file=''):
+def _jd_matches_queue(data, expected_jid):
+
+
+
+
+
+    d = data or {}
+    if not d.get("jd_text"):
+        return False
+    got = str(d.get("jobId") or "")
+    exp = str(expected_jid or "")
+    if exp and got and got != exp:
+        return False
+    return True
+
+
+def step_read_many(indices):
+
+
+
+
+
+
+
+
+
+    try:
+        idxs = [int(x) for x in indices]
+    except Exception:
+        print("ERROR: --indices 需形如 1,3,5")
+        return False
+    idxs = [i for i in idxs if i >= 1]
+    if not idxs:
+        print("ERROR: --indices 需形如 1,3,5")
+        return False
+
+    got = []
+    for idx in idxs:
+        print("\n" + "─" * 56)
+        ok = step_read(idx)
+        if not ok:
+            print(f"[批量读] ✗ 第 {idx} 条读取失败，已中止后续读取（继续读会读错岗位）")
+            break
+        data = {}
+        try:
+            data = atomic_load_json(CURRENT_JD, default={}, label="current_jd") or {}
+        except Exception as e:
+            print(f"[批量读] ⚠ 第 {idx} 条读取失败: {e}")
+            break
+
+
+
+
+        _exp_jid = ""
+        try:
+            _exp_jid = str((load_jobs()[idx - 1] or {}).get("jobId") or "")
+        except Exception:
+            _exp_jid = ""
+        _got_jid = str(data.get("jobId") or "")
+        if not _jd_matches_queue(data, _exp_jid):
+            print(f"[批量读] ✗ 第 {idx} 条未取到有效 JD（页面漂移/残留），已中止后续读取，不落盘脏数据")
+            break
+        try:
+            atomic_dump_json(os.path.join(WORK_DIR, "current_jd_{0}.json".format(idx)), data, indent=2)
+        except Exception as e:
+            print(f"[批量读] ⚠ 第 {idx} 条落盘失败: {e}")
+            break
+        got.append((idx, data))
+        _log_read_index(idx, data.get("jobId"))
+
+    print("\n" + "═" * 56)
+    ok_n = len([1 for _i, d in got if d.get("jd_text")])
+    print(f"[批量读] 完成 {ok_n}/{len(idxs)} 条")
+    for idx, d in got:
+        path = os.path.join(WORK_DIR, "current_jd_{0}.json".format(idx))
+        print(f"  [{idx}] {d.get('title', '')} | {d.get('company', '')} | {d.get('salary', '')} "
+              f"| {len(d.get('jd_text') or '')}字 | {path}")
+    if got:
+        print("[批量读] ★ 下一步: 逐条读上面的文件 → write-decision → decide --index N")
+        print("[批量读] ★ 注意: 每条 decide 前要重新 write-decision，决策只对本条有效")
+    return ok_n > 0
+
+
+def _print_evidence_breakdown(data, jd_txt):
+
+
+
+
+
+
+
+
+    sub = (data or {}).get('sub') or {}
+    for f in decision_schema.SUB_FIELDS:
+        node = sub.get(f) or {}
+        ev = str(node.get('evidence', '') or '')
+        try:
+            n = len(decision_schema.normalize(ev))
+            lim = int(decision_schema._min_chars(f) or 0)
+
+            _hit_ret = decision_schema.evidence_hit(ev, jd_txt) if ev else (False, 0)
+            hit = bool(_hit_ret[0]) if isinstance(_hit_ret, tuple) else bool(_hit_ret)
+            len_ok = decision_schema._ev_len_ok(f, ev, n, lim)
+        except Exception:
+            n, lim, hit, len_ok = len(ev), 0, False, False
+        ok = len_ok and hit
+        if ok:
+            why = ''
+        elif not len_ok:
+            why = '  ← 太短，复制整句原文'
+        else:
+            why = '  ← 原文里找不到，检查是否概括改写'
+
+
+        snippet = ev.replace('\n', ' ')[:20]
+        print("[决策]   %-9s %-4s 证据 %d/%d 字 命中=%s  原文「%s」%s"
+              % (f, 'OK' if ok else 'FAIL', n, lim, '是' if hit else '否', snippet, why))
+
+def step_write_decision(decision, reason='', sub_json='', evidence_json='', sub_file='', evidence_file='', allow_incomplete=False):
 
 
 
@@ -957,18 +2083,6 @@ def step_write_decision(decision, reason='', sub_json='', evidence_json='', sub_
 
 
     data = {"decision": decision, "reason": reason}
-
-    def _read_json_file(path, label):
-        if not path:
-            return ''
-        try:
-            with open(path, "r", encoding="utf-8") as _f:
-                raw = _f.read()
-            json.loads(raw)
-            return raw
-        except Exception as _e:
-            print(f"[决策] ⚠ {label} 文件不可用({path}): {_e}")
-            return ""
 
     def _parse_json_arg(raw, label):
         if not raw:
@@ -991,26 +2105,151 @@ def step_write_decision(decision, reason='', sub_json='', evidence_json='', sub_
         data['prompt_version'] = 'unknown'
         data['rules_version'] = 'unknown'
     data['decided_at'] = time.strftime('%Y-%m-%d %H:%M:%S')
+
+
+
+    if not str(data.get('jobId', '') or '').strip():
+        try:
+            if os.path.exists(CURRENT_JD):
+                with open(CURRENT_JD, 'r', encoding='utf-8-sig') as _jf:
+                    _cur_jid = str((json.load(_jf) or {}).get('jobId', '') or '')
+                if _cur_jid:
+                    data['jobId'] = _cur_jid
+        except Exception as _e:
+            print(f"[决策] WARN jobId 回填失败(不影响写入): {_e}")
     if _sub:
         data['sub'] = _sub
     if _ev:
         data['evidence'] = _ev
 
 
+
     try:
+
+
+
+
+
+
+        if (decision_schema.gate_mode() != 'off'
+                and not data.get('evidence') and isinstance(data.get('sub'), dict)):
+            _quotes = []
+            for _f in decision_schema.SUB_KEYS:
+                _node = data['sub'].get(_f) or {}
+                _q = str((_node or {}).get('evidence', '') or '').strip()
+                if _q:
+                    _quotes.append(_q)
+            if _quotes:
+                data['evidence'] = {'quotes': _quotes, 'source': 'auto_aggregated_from_sub'}
+                print("[决策] · 未提供顶层 evidence，已从 sub 四项证据自动聚合 %d 条" % len(_quotes))
+
         _missing = decision_schema.missing_fields(data)
-        if _missing:
-            print(f"[决策] · 结构预检: 缺字段 {_missing}（取证门将记为结构不完整）")
+
+
+
+        _gate_off = decision_schema.gate_mode() == 'off'
+        if _gate_off:
+            pass
+        elif not allow_incomplete and _missing:
+            print(f"[决策] ✗ 写入被拒：结构不完整，缺少字段 {sorted(_missing)}")
+            print("[决策] ★ 请补全后再重试，例如:")
+            print('  python scripts/serial_loop.py --step write-decision --decision APPROVE --reason "理由" \\')
+            print('      --sub-file C:/path/sub.json --evidence-file C:/path/evidence.json')
+            return False
+        elif _missing and allow_incomplete:
+            print(f"[决策] · 允许不完整模式(仅特殊场景)：仍缺 {sorted(_missing)}，已放行但取证门将记录")
     except Exception:
         pass
+
+
+
+
+    try:
+        _jd_txt = ''
+        if os.path.exists(CURRENT_JD):
+            with open(CURRENT_JD, 'r', encoding='utf-8-sig') as _jf:
+                _cur_for_ev = json.load(_jf) or {}
+
+
+                _jd_txt = (decision_schema.build_evidence_corpus(_cur_for_ev)
+                           or _cur_for_ev.get('jd_text', '') or '')
+        if _jd_txt and data.get('sub'):
+            _pre = decision_schema.validate(data, _jd_txt, mode=decision_schema.gate_mode())
+            if not _pre.get('ok', True) or not _pre.get('evidence_ok', True):
+                _detail = '; '.join((_pre.get('errors') or _pre.get('warnings')) or [])[:200]
+                _mode = _pre.get('mode', 'shadow')
+                if _mode == 'enforce' and not allow_incomplete:
+                    print("[决策] ✗ 写入被拒：取证门(enforce)未通过 —— %s" % (_detail or '证据未在 JD 原文中命中'))
+                    print("[决策] · 后果: 证据编造的 APPROVE 票不得写入，否则会被强制改判 REJECT 并污染投放")
+                    print("[决策] · 补救: evidence 必须是 JD 原文的连续摘录（去空白后子串命中，默认≥15字）")
+                    print('  python scripts/serial_loop.py --step write-decision --decision APPROVE --reason "理由" \\')
+                    print('      --sub-file C:/path/sub.json --evidence-file C:/path/evidence.json')
+                    return False
+                print("[决策] · 取证门(%s)提示: %s" % (_mode, _detail or '证据未命中，已记录观察'))
+
+                if not _pre.get('evidence_ok', True) and decision_schema.gate_mode() != 'off':
+                    _print_evidence_breakdown(data, _jd_txt)
+    except Exception as _e:
+        print(f"[决策] WARN 证据预检异常(不影响写入判定): {_e}")
 
 
     atomic_dump_json(DECISION_FILE, data, indent=2)
     print(f"[决策] ✓ decision.json 已覆写: {decision}")
     if reason:
         print(f"[决策] 理由: {reason}")
-    print(f"[决策] 下一步: python serial_loop.py --step decide --index {load_serial_progress().get('current_index', 'N')}")
+
+
+    try:
+        _pending = _pending_decided_indices()
+        if _pending:
+            print(f"[决策] 待决策索引: {','.join(map(str,_pending))}")
+            print(f"[决策] 下一步: python serial_loop.py --step decide --index {_pending[0]}")
+        else:
+            print(f"[决策] 下一步: python serial_loop.py --step decide --index {load_serial_progress().get('current_index', 'N')}")
+    except Exception:
+        print(f"[决策] 下一步: python serial_loop.py --step decide --index {load_serial_progress().get('current_index', 'N')}")
     return True
+
+
+def _jd_evidence_block(index):
+
+
+
+
+
+
+
+    try:
+        _jobs = load_jobs() or []
+        _tgt_jid = ""
+        if 0 <= index - 1 < len(_jobs):
+            _tgt_jid = str((_jobs[index - 1] or {}).get("jobId", "") or "")
+
+
+        _per_path = os.path.join(WORK_DIR, "current_jd_{0}.json".format(index))
+        if os.path.exists(_per_path):
+            _per = atomic_load_json(_per_path, default={}, label="current_jd_n") or {}
+            _per_jid = str(_per.get("jobId", "") or "")
+            if _per_jid:
+                if _tgt_jid and _per_jid != _tgt_jid:
+                    return ("current_jd_{0}.json 是 {1}，本条目标是第 {0} 条({2})"
+                            .format(index, _per_jid[:12], _tgt_jid[:12]))
+                return ""
+        _cur = atomic_load_json(CURRENT_JD, default={}, label="current_jd") or {}
+        _cur_jid = str(_cur.get("jobId", "") or "")
+        _jobs = load_jobs() or []
+        _tgt_jid = ""
+        if 0 <= index - 1 < len(_jobs):
+            _tgt_jid = str((_jobs[index - 1] or {}).get("jobId", "") or "")
+        if not _cur_jid:
+            return "current_jd.json 无 jobId，无法确认本条 JD 已读"
+        if _tgt_jid and _cur_jid != _tgt_jid:
+            return (f"current_jd 是第 {_cur.get('index')} 条({_cur_jid[:12]})，"
+                    f"本条目标是第 {index} 条({_tgt_jid[:12]})")
+        return ""
+    except Exception as _e:
+        print(f"[串行] WARN JD 错位校验异常(不拦截): {_e}")
+        return ""
 
 
 def step_decide(index):
@@ -1019,39 +2258,164 @@ def step_decide(index):
 
 
 
+    _tab_ok, _tab_reason = ensure_target_tab_or_halt()
+    if not _tab_ok:
+        print(f"[串行] ⚠ tab 一致性校验失败, 原因码: {_tab_reason}")
+        print("[串行] ★ 当前活动页不是本轮登记的目标页, 为避免读错岗位已停止。")
+        return False
+
     if not os.path.exists(DECISION_FILE):
         print(f"ERROR: {DECISION_FILE} 不存在，AI尚未做决策")
         print(f"★ AI请先阅读 current_jd.json，然后写入 decision.json")
         return False
 
-    with open(DECISION_FILE, 'r', encoding='utf-8') as f:
-        decision_data = json.load(f)
+
+
+
+
+    try:
+        _cur_jd_check = atomic_load_json(CURRENT_JD, default={}, label="current_jd") or {}
+        _cur_jd_index = _cur_jd_check.get("index")
+        _cur_jd_jid = str(_cur_jd_check.get("jobId", "") or "")
+        _tgt_jid = ""
+        try:
+            _tgt_jobs = load_jobs() or []
+            if 0 <= index - 1 < len(_tgt_jobs):
+                _tgt_jid = str((_tgt_jobs[index - 1] or {}).get("jobId", "") or "")
+        except Exception:
+            _tgt_jid = ""
+        if not _cur_jd_check:
+            print("[串行] ⚠ JD 读取核对: current_jd.json 不存在或为空，本条未读 JD")
+            print(f"[串行] · 若本条需语义判定，请先 read --index {index}，否则规则层结论可能不准")
+        elif _tgt_jid and _cur_jd_jid and _cur_jd_jid != _tgt_jid:
+            print(f"[串行] ⚠ JD 读取核对: 当前 JD 是第 {_cur_jd_index} 条({_cur_jd_jid[:12]}), "
+                  f"本决策目标是第 {index} 条({_tgt_jid[:12]})")
+            print(f"[串行] · 若本条已被规则层直接排除可忽略；否则请先 read --index {index} 再决策")
+    except Exception as _e:
+        print(f"[串行] WARN JD 读取核对异常(不影响决策): {_e}")
+
+
+
+    decision_data = atomic_load_json(DECISION_FILE, default={}, label="decision")
+    if not isinstance(decision_data, dict):
+        decision_data = {}
+
+
+
+
+
+
+
+    if not decision_data:
+        print("[串行] ⚠ decision.json 内容为空（null / {}），本轮无决策可校验：不写审计、不投递")
+        print("[串行] · 处理: 让 AI 重新写入 decision.json，或用 --step write-decision 显式落一条决策")
+        return False
 
     decision = decision_data.get('decision', '').upper()
     reason = decision_data.get('reason', '')
 
 
 
+
+    if decision == 'APPROVE':
+        _jd_strict = True
+        try:
+            from scripts.profile_loader import get_profile
+            _jd_strict = (get_profile() or {}).get('strict_jd_gate', True)
+        except Exception:
+            pass
+        if _jd_strict:
+            _g_block = _jd_evidence_block(index)
+            if _g_block:
+                print(f"[串行] ✗ 决策证据错位，本条不投递: {_g_block}")
+                print(f"[串行] · 处理: python serial_loop.py --step read --index {index} "
+                      f"重读本条 JD，确认后重新 write-decision / decide")
+                print(f"[串行] · 如确需放行: user_profile.json 设 \"strict_jd_gate\": false")
+                return False
+
+
+
     try:
         _jd_text = ''
+        _cur_jd = {}
         if os.path.exists(CURRENT_JD):
-            with open(CURRENT_JD, 'r', encoding='utf-8') as _jf:
-                _jd_text = (json.load(_jf) or {}).get('jd_text', '') or ''
-        _gate = decision_schema.validate(
-            decision_data, _jd_text,
-            audit_dir=WORK_DIR,
-            job_id=str(decision_data.get('jobId', '') or ''),
-        )
+            with open(CURRENT_JD, 'r', encoding='utf-8-sig') as _jf:
+                _cur_jd = json.load(_jf) or {}
+
+                _jd_text = (decision_schema.build_evidence_corpus(_cur_jd)
+                            or _cur_jd.get('jd_text', '') or '')
+
+
+
+
+        _jobs_for_audit = []
+        try:
+            _jobs_for_audit = load_jobs()
+        except Exception:
+            _jobs_for_audit = []
+        _audit_jid, _audit_meta = decision_schema.resolve_audit_job_meta(
+            index, _jobs_for_audit, _cur_jd)
+        if not _audit_jid:
+            _audit_jid = resolve_audit_job_id(decision_data, _cur_jd)
+        _auto_reject = decision_data.get('auto_reject') if isinstance(decision_data, dict) else None
+        if isinstance(_auto_reject, dict) and _auto_reject.get('kind'):
+
+            _auto_reason = _auto_reject.get('reason') or decision_data.get('reason', '')
+            _wrote = decision_schema.audit_rule_decision(
+                WORK_DIR, _audit_jid, 'REJECT', _auto_reason,
+                kind=_auto_reject.get('kind'), job_meta=_audit_meta,
+            )
+            print("[串行] · 规则级决策%s(%s): %s" % (
+                '已记审计' if _wrote else '审计已存在，不重复记',
+                _auto_reject.get('kind'), str(_auto_reason)[:60]))
+            _gate = {
+                'ok': True, 'errors': [], 'warnings': [], 'mode': 'rules_prefilter',
+                'evidence_ok': None, 'forced_decision': None,
+            }
+        else:
+            _gate = decision_schema.validate(
+                decision_data, _jd_text,
+                audit_dir=WORK_DIR,
+                job_id=_audit_jid,
+                job_meta=_audit_meta,
+            )
+
+
+        if not _audit_jid and _gate.get('mode') != 'off':
+            print("[串行] ⚠ 审计缺岗位标识: decision.json 与 current_jd.json 均无 jobId，本条审计无法回指岗位")
         if not _gate['ok']:
             _errs = '; '.join(_gate['errors'])[:160]
             print(f"[串行] ⚠ 取证门未通过({_gate['mode']}): {_errs}")
             if _gate.get('forced_decision'):
+
+                orig_dec = str(decision_data.get('decision', '')).upper()
+                orig_rea = str(decision_data.get('reason', ''))
+                missing = sorted(_gate.get('missing_fields', []) or [])
+                print("[串行] · 原决策: %s | 原理由: %s" % (orig_dec, orig_rea))
+                print("[串行] · 缺字段: %s" % (', '.join(missing) if missing else '（无）'))
+                print("[串行] · 后果: 该决策票将被强制改判 REJECT，不会进入投递流程")
+                print("[串行] ★ 补全命令示例:")
+                print("    python scripts/serial_loop.py --step write-decision --decision APPROVE --reason \"理由\" \\")
+                print("        --sub-file C:/path/sub.json --evidence-file C:/path/evidence.json")
                 decision = _gate['forced_decision']
-                reason = f"取证门拦截: {'; '.join(_gate['errors'])[:120]}"
+                reason = "取证门拦截: %s" % ('; '.join(_gate['errors'])[:120])
                 decision_data['decision'] = decision
                 decision_data['reason'] = reason
+
+                decision_data.setdefault('original_decision', orig_dec)
+                decision_data.setdefault('original_reason', orig_rea)
                 atomic_dump_json(DECISION_FILE, decision_data, indent=2)
-                print("[串行] ⚠ APPROVE 被取证门强制改判 REJECT")
+                print("[串行] ⚠ APPROVE 被取证门强制改判 REJECT（已保留 original_decision/original_reason）")
+        elif _gate.get('evidence_ok') is True and _gate.get('mode') != 'off':
+
+
+            _sub = decision_data.get('sub') or {}
+            _parts = []
+            for _f in decision_schema.SUB_KEYS:
+                _n = _sub.get(_f) or {}
+                if isinstance(_n, dict):
+                    _parts.append('%s=%s' % (_f[:4], (str(_n.get('verdict', ''))[:4] or '-')))
+            print("[串行] · 取证门通过: 四项证据均取自JD原文且达最短字数 (%s)" % ' '.join(_parts))
         elif _gate.get('warnings'):
             print(f"[串行] · 取证门观察{len(_gate['warnings'])}项: {_gate['warnings'][0][:120]}")
     except Exception as _e:
@@ -1075,7 +2439,13 @@ def step_decide(index):
         print("[串行] ⚠ 去重拦截: 该岗位已在累计台账中投递成功，禁止重复投递")
         decision = 'REJECT'
         reason = '重复投递拦截: 累计台账已存在该 jobId 的投递记录'
-        atomic_dump_json(DECISION_FILE, {'decision': 'REJECT', 'reason': reason}, indent=2)
+
+
+        decision_data.setdefault('original_decision', 'APPROVE')
+        decision_data.setdefault('original_reason', str(decision_data.get('reason', '') or ''))
+        decision_data['decision'] = decision
+        decision_data['reason'] = reason
+        atomic_dump_json(DECISION_FILE, decision_data, indent=2)
 
 
     if decision == 'APPROVE':
@@ -1085,7 +2455,11 @@ def step_decide(index):
             print(f"[串行] ⚠ APPROVE 被强制改判 REJECT（规则层优先）")
             decision = 'REJECT'
             reason = f"规则拦截: {_r['reason']}"
-            atomic_dump_json(DECISION_FILE, {'decision': 'REJECT', 'reason': reason}, indent=2)
+            decision_data.setdefault('original_decision', 'APPROVE')
+            decision_data.setdefault('original_reason', str(decision_data.get('reason', '') or ''))
+            decision_data['decision'] = decision
+            decision_data['reason'] = reason
+            atomic_dump_json(DECISION_FILE, decision_data, indent=2)
 
     result_entry = {
         'index': index,
@@ -1104,9 +2478,53 @@ def step_decide(index):
             print("ERROR: WebBridge 不可达")
             return False
 
+
+        _pace_before_deliver(progress)
+
         status, detail = deliver_inplace(jid, job_info=job)
+
+        _pace_after_deliver(progress, status)
+
+
+
+
+        try:
+            _blk, _blk_txt = chat_block_state()
+            if _blk:
+                _blk_how = dismiss_chat_block()
+                status, detail = finalize_delivery_status(
+                    status, detail, True, _blk_txt, _blk_how)
+                print(f"[串行] 收尾清理画像弹窗: {_blk_how} → 改判 {status}")
+        except Exception as _blk_err:
+            print(f"[串行] ⚠ 收尾清理画像弹窗异常({type(_blk_err).__name__}), 继续")
+
         result_entry['deliver_status'] = status
         result_entry['deliver_detail'] = detail
+        result_entry['delivered_at'] = time.strftime('%Y-%m-%d %H:%M:%S')
+
+
+
+
+
+        _ev_level = _classify_evidence(detail)
+        result_entry['evidence_level'] = _ev_level
+
+
+
+        result_entry['evidence_pending'] = bool(
+            status == 'success' and _ev_level != 'strong')
+        if status == 'success' and _ev_level != 'strong':
+
+
+
+
+            try:
+                _pend = (stats_core.compute() or {}).get('evidence_pending') or {}
+                _pend_txt = (f"（待核验合计 {int(_pend.get('pending_success') or 0) + 1} 份"
+                             f"，其中今日 {int(_pend.get('pending_open') or 0) + 1} 份）")
+            except Exception:
+                _pend_txt = ""
+            print(f"[串行] 投递成功（页面证据等级 {_ev_level}，已计投递）{_pend_txt}")
 
         print(f"[串行] 投递结果: {status} - {detail}")
         invalidate_delivered_cache()
@@ -1121,7 +2539,8 @@ def step_decide(index):
             if index not in progress.get('processed', []):
                 progress.setdefault('processed', []).append(index)
             progress.setdefault('results', []).append(result_entry)
-            progress['target_met'] = check_delivery_target(PROGRESS_FILE)['target_met']
+            _append_recent_result(result_entry)
+            progress['target_met'] = check_delivery_target(PROGRESS_FILE, quiet=True)['target_met']
             print(f"[串行] ★★★ 命中 {status}，立即停机（不做清障复投，不自动重试）★★★")
             _halt(_code, detail, progress)
             print(f"[串行] ★ 自动生成投递汇总...")
@@ -1175,6 +2594,14 @@ def step_decide(index):
             print(f"[串行] ★ 自动生成投递汇总...")
             step_finish()
             return True
+
+
+
+
+
+        if status == 'profile_mismatch':
+            apply_profile_mismatch(progress, detail)
+            save_serial_progress(progress)
 
 
 
@@ -1234,19 +2661,22 @@ def step_decide(index):
             progress['consecutive_unknown_count'] = 0
 
         if target_check["target_met"]:
-            print(f"\n[串行] ★★★ 投递目标 {DAILY_TARGET} 份已达成！★★★")
+            print(f"\n[串行] ★★★ 今日投递目标 {_eff_target()} 份已达成！★★★")
             progress['target_met'] = True
 
             _halt('target_reached',
-                  f"已投递 {target_check.get('delivered_count', DAILY_TARGET)} 份"
-                  f"，达成目标 {DAILY_TARGET}", progress, fatal=False)
+                  f"今日已投递 {target_check.get('today_count', DAILY_TARGET)} 份"
+                  f"，达成日目标 {_eff_target()}"
+                  f"（累计去重 {target_check.get('cumulative', '?')} 份）",
+                  progress, fatal=False)
 
             if index not in progress.get('processed', []):
                 progress.setdefault('processed', []).append(index)
             progress.setdefault('results', []).append(result_entry)
+            _append_recent_result(result_entry)
             save_serial_progress(progress)
             if os.path.exists(DECISION_FILE):
-                _safe_clear(DECISION_FILE)
+                _clear_decision_file()
 
             print(f"[串行] ★ 自动生成投递汇总...")
             step_finish()
@@ -1264,32 +2694,54 @@ def step_decide(index):
     if index not in progress.get('processed', []):
         progress.setdefault('processed', []).append(index)
     progress.setdefault('results', []).append(result_entry)
+    _append_recent_result(result_entry)
     save_serial_progress(progress)
 
 
     if os.path.exists(DECISION_FILE):
-        _safe_clear(DECISION_FILE)
+        _clear_decision_file()
 
     print(f"[串行] ✓ 第{index}条处理完成")
 
 
-    if progress.get('target_met'):
-        print(f"[串行] ★ 投递目标已达成")
-        print(f"[串行] ★ 下一步: python serial_loop.py --step finish")
-    elif index < len(jobs):
 
-        print(f"[串行] 下一条: python serial_loop.py --step read --index {index+1}")
+
+
+    try:
+        _tgt_live = bool(check_delivery_target(PROGRESS_FILE, quiet=True).get('target_met'))
+    except Exception:
+        _tgt_live = False
+    if _tgt_live:
+        print(f"[串行] ★ 今日投递目标已达成")
+        print(f"[串行] ★ 下一步: python serial_loop.py --step finish")
     else:
 
-        print(f"[串行] ★ 本批{len(jobs)}条已全部处理完毕！")
-        if is_exhausted():
 
-            print(f"[串行] ★ 当前页面已穷尽")
-            print(f"[串行] ★ 下一步: python serial_loop.py --step evolve")
+
+        _next_idx = _next_pending_index(jobs, progress.get('processed', []))
+        if _next_idx is not None:
+            if _next_idx != index:
+                print(f"[串行] 本批仍有未处理岗位: 第{_next_idx}条"
+                      f"（已处理 {len(set(progress.get('processed', [])))}/{len(jobs)}）")
+
+            if progress.get('current_index') != _next_idx:
+                progress['current_index'] = _next_idx
+                try:
+                    save_serial_progress(progress)
+                except Exception:
+                    pass
+            print(f"[串行] 下一条: python serial_loop.py --step read --index {_next_idx}")
         else:
 
-            print(f"[串行] ★ 当前页面还有更多岗位可加载")
-            print(f"[串行] ★ 下一步: python serial_loop.py --step next-batch")
+            print(f"[串行] ★ 本批{len(jobs)}条已全部处理完毕！")
+            if is_exhausted():
+
+                print(f"[串行] ★ 当前页面已穷尽")
+                print(f"[串行] ★ 下一步: python serial_loop.py --step evolve")
+            else:
+
+                print(f"[串行] ★ 当前页面还有更多岗位可加载")
+                print(f"[串行] ★ 下一步: python serial_loop.py --step next-batch")
 
     return True
 
@@ -1336,10 +2788,11 @@ def step_reset_failed(include_terminal=False):
 
 
 
-    try:
-        progress = load_serial_progress()
-    except Exception as e:
-        print(f"[清理] serial_progress 读取失败，已中止（台账未做任何修改，可重试）: {e}")
+
+
+    progress, _damaged = _load_serial_progress_checked()
+    if _damaged:
+        print("[清理] serial_progress 台账损坏，已中止（台账未做任何修改，请先修复或删除该文件后重试）")
         return False
     new_results = []
     for r in (progress.get('results', []) or []):
@@ -1388,6 +2841,195 @@ def step_reset_failed(include_terminal=False):
     return True
 
 
+def _load_chat_verify():
+
+    path = os.path.join(WORK_DIR, 'chat_verify.json')
+    try:
+        with open(path, encoding='utf-8-sig') as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _apply_chat_evidence(cv):
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+    if not isinstance(cv, dict) or cv.get('skipped'):
+        return 0
+    items = cv.get('items') or []
+    if not isinstance(items, list) or not items:
+        return 0
+    by_job = {}
+    for it in items:
+        if isinstance(it, dict) and it.get('jobId'):
+            by_job[str(it['jobId'])] = it
+
+
+    upd = {}
+
+
+    state_upd = {}
+    for jid, it in by_job.items():
+        if it.get('matched'):
+            _ok = bool(it.get('delivered'))
+            upd[jid] = 'strong' if _ok else 'weak'
+            state_upd[jid] = 'verified' if _ok else 'weak'
+        elif not it.get('anonymous'):
+
+            state_upd[jid] = 'missing'
+
+    changed = 0
+    stamp = time.strftime('%Y-%m-%d %H:%M:%S')
+    dist = None
+    ledger_total = 0
+
+
+    ledger_path = os.path.join(WORK_DIR, 'delivery_unified.json')
+    ledger = None
+    try:
+        if os.path.exists(ledger_path):
+            with open(ledger_path, encoding='utf-8-sig') as f:
+                ledger = json.load(f)
+    except Exception as e:
+        print(f"[核验] ⚠ 台账读取失败，证据改为只回填进度: {e}")
+
+
+
+
+
+    _EV_RANK = {'strong': 3, 'weak': 2, 'none': 1}
+    try:
+        from scripts.stats_core import derive_chat_state as _derive_st, _STATE_RANK as _ST_RANK
+    except Exception:
+        _derive_st, _ST_RANK = None, {'verified': 4, 'weak': 3, 'missing': 2, 'unverified': 1}
+    if isinstance(ledger, dict):
+        dist = {'strong': 0, 'weak': 0, 'none': 0}
+        for rec in (ledger.get('delivered') or []):
+            if not isinstance(rec, dict):
+                continue
+            ledger_total += 1
+            jid = str(rec.get('jobId') or '')
+            lvl = upd.get(jid)
+            _st = state_upd.get(jid)
+            _dirty = False
+            _old_lvl = str(rec.get('chat_evidence') or 'none')
+
+
+
+
+
+            _old_st = None
+            if _st:
+                _old_st = (_derive_st(rec) if _derive_st else
+                           (rec.get('chat_state') or 'unverified'))
+            if lvl and _EV_RANK.get(lvl, 0) > _EV_RANK.get(_old_lvl, 0):
+                rec['chat_evidence'] = lvl
+                rec['chat_evidence_at'] = stamp
+                _dirty = True
+            if _st:
+                if _ST_RANK.get(_st, 0) > _ST_RANK.get(_old_st, 0):
+                    rec['chat_state'] = _st
+                    rec['chat_state_at'] = stamp
+
+                    rec['chat_verified'] = (_st == 'verified')
+                    _dirty = True
+            if _dirty:
+                changed += 1
+            _l = str(rec.get('chat_evidence') or 'none')
+            dist[_l if _l in dist else 'none'] += 1
+        try:
+            tmp = ledger_path + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump(ledger, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, ledger_path)
+        except Exception as e:
+            print(f"[核验] ⚠ 台账证据回写失败: {e}")
+
+
+    progress = load_serial_progress()
+    results = progress.get('results') or []
+    for r in results:
+        if not isinstance(r, dict) or r.get('deliver_status') != 'success':
+            continue
+        _jid = str(r.get('jobId') or '')
+        lvl = upd.get(_jid)
+        _st = state_upd.get(_jid)
+
+        _old_st2 = None
+        if _st:
+            _old_st2 = (_derive_st(r) if _derive_st else (r.get('chat_state') or 'unverified'))
+        if lvl and _EV_RANK.get(lvl, 0) > _EV_RANK.get(str(r.get('evidence_level') or 'none'), 0):
+            r['evidence_level'] = lvl
+        if _st and _ST_RANK.get(_st, 0) > _ST_RANK.get(_old_st2, 0):
+            r['chat_state'] = _st
+
+    if dist is None:
+        dist = {'strong': 0, 'weak': 0, 'none': 0}
+        for r in results:
+            if isinstance(r, dict) and r.get('deliver_status') == 'success':
+                _l = str(r.get('evidence_level') or 'none')
+                dist[_l if _l in dist else 'none'] += 1
+
+
+
+    progress['weak_evidence_count'] = dist['weak']
+    progress['evidence_dist'] = dist
+    progress['evidence_dist_total'] = ledger_total
+    try:
+        save_serial_progress(progress)
+    except Exception as e:
+        print(f"[核验] ⚠ 证据回填落盘失败: {e}")
+    if ledger_total:
+        print(f"[核验] 证据回填: strong {dist['strong']} | weak {dist['weak']} | none {dist['none']}"
+              f"（台账 {ledger_total} 条成功投递口径，改动 {changed} 条）")
+    else:
+        print(f"[核验] 证据回填: strong {dist['strong']} | weak {dist['weak']} | none {dist['none']}"
+              f"（以消息列表会话为准，改动 {changed} 条）")
+    return changed
+
+
+def step_verify_chat(limit=0, force=False):
+
+    from scripts import chat_verify
+    try:
+        res = chat_verify.run(WORK_DIR, limit=limit, force=force)
+    except Exception as e:
+        print(f"[核验] ⚠ 会话核验异常: {e}")
+        return False
+    if res.get('skipped'):
+        return True
+    total = int(res.get('total') or 0)
+    matched = int(res.get('matched') or 0)
+    anon = int(res.get('anonymous') or 0)
+    missing = int(res.get('missing') or 0)
+    _apply_chat_evidence(res)
+    if missing:
+        print(f"[核验] 提示: {missing} 条未在消息列表找到会话，详见 chat_verify.json")
+        return False
+    if anon:
+        print(f"[核验] ✓ 待核投递均有会话；{anon} 条为公司名脱敏，无法按公司比对（不计异常）")
+        return True
+    print("[核验] ✓ 待核投递均已存在对应会话")
+    return True
+
+
 def step_finish():
 
 
@@ -1398,33 +3040,109 @@ def step_finish():
 
     print("[完成] ═══ 生成投递汇报 ═══")
 
+
+
+
+
+
+
+    try:
+        from scripts import stats_core as _sc_fin
+        _pending_open = int((_sc_fin.compute().get("evidence_pending") or {})
+                            .get("pending_open") or 0)
+    except Exception:
+        _pending_open = 0
+    _auto_verified = False
+    if _pending_open > 0:
+        print(f"[完成] 还有 {_pending_open} 条投递消息列表还没刷出会话，先自动核验…")
+        try:
+            step_verify_chat()
+            _auto_verified = True
+        except Exception as _e:
+            print(f"[完成] ⚠ 自动核验未完成（不影响生成汇总）: {_e}")
+
     output_path = os.path.join(WORK_DIR, "投递汇总.html")
     snap = ent.status_snapshot()
     result = build_report(progress_file=PROGRESS_FILE, output_path=output_path,
                           entitlement_info=snap)
 
     if result:
-        print(f"\n[完成] ★ 投递汇报已生成: {result}")
+        _FINISH_DONE['v'] = True
+        print(f"\n[完成] ★ 投递汇总已就绪（路径见上）")
         print(f"[完成] ★ 投递流程结束")
         print(f"[完成] 授权状态: {snap['title']}；{ent.activation_hint(snap)}")
         if snap["wechat_id"]:
             print(f"[完成] 联系方式: {snap['wechat_id']}")
 
 
-        target_check = check_delivery_target(PROGRESS_FILE)
+        target_check = check_delivery_target(PROGRESS_FILE, quiet=True)
         page_state = load_page_state()
         batch_state = get_state()
 
         print(f"\n{'='*60}")
         print(f"最终统计")
         print(f"{'='*60}")
-        print(f"投递目标: {DAILY_TARGET} 份")
-        print(f"实际投递: {target_check['delivered_count']} 份")
-        print(f"目标达成: {'是' if target_check['target_met'] else '否'}")
+        print(f"日目标: {_eff_target()} 份（当天口径）")
+        print(f"今日投递: {target_check.get('today_count', 0)} 份")
+        print(f"累计去重成功: {target_check.get('cumulative', 0)} 份")
+        print(f"今日达标: {'是' if target_check['target_met'] else '否'}")
         print(f"处理页面数: {page_state.get('pages_processed', 0)}")
         print(f"已尝试关键词: {len(page_state.get('tried_keywords', []))} 个")
-        print(f"总提取岗位: {batch_state.get('total_extracted', 0)} 条")
+
+
+        _ky = page_state.get('keyword_yield') or {}
+        _extract_sum = 0
+        _deliverable_sum = 0
+        if isinstance(_ky, dict):
+            for _v in _ky.values():
+                _extract_sum += int((_v or {}).get('total', 0) or 0)
+                _deliverable_sum += int((_v or {}).get('deliverable', 0) or 0)
+        if _extract_sum <= 0:
+            _extract_sum = batch_state.get('total_extracted', 0)
+        print(f"本次运行提取岗位: {_extract_sum} 条" + (f"（规则层可投 {_deliverable_sum} 条）" if _deliverable_sum else ""))
         print(f"总滚动次数: {batch_state.get('total_scrolls', 0)} 次")
+
+
+        _ep_sum = {}
+        try:
+            from scripts import stats_core as _sc_ep
+            _ep_sum = (_sc_ep.compute() or {}).get('evidence_pending') or {}
+        except Exception:
+            _ep_sum = {}
+        if _ep_sum.get('pending_success'):
+            print(f"页面刷新提示: 消息列表暂未刷出 {_ep_sum.get('pending_success', 0)} 份"
+                  f" | 其中今日 {_ep_sum.get('today_open', 0)} 份"
+                  f"（BOSS 页面刷新延迟，按成功计入，不需补投、不计失败）")
+            if _auto_verified:
+                print(f"        本次已自动核验；仍是历史批次里页面未刷出的记录，不影响今日统计")
+            else:
+                print(f"        建议: 先跑 verify-chat 补齐，再 finish 出汇总")
+        _cv = _load_chat_verify()
+        if _cv:
+            if int(_cv.get('conversation_rows', 0) or 0) <= 0:
+                print("会话佐证: ⚠ 上次核验未读到任何会话行（采集失败），结论无效"
+                      f"（{_cv.get('checked_at', '')}）")
+            else:
+                print(f"会话佐证: 核对 {_cv.get('total', 0)} 条 | 命中 {_cv.get('matched', 0)}"
+                      f" | 未命中 {_cv.get('missing', 0)} | 匿名未比中 {_cv.get('anonymous', 0)}"
+                      f"（{_cv.get('checked_at', '')}）")
+            _pg = _load_serial_progress_checked()[0]
+            _dist = (_pg.get('evidence_dist') or {})
+            _dt = _pg.get('evidence_dist_total') or 0
+
+
+            if not _dist:
+                try:
+                    _uni = atomic_load_json(os.path.join(WORK_DIR, stats_core.UNIFIED_FILE),
+                                            default={}, label="unified")
+                    _dist = (_uni or {}).get('evidence_dist') or {}
+                    _dt = (_uni or {}).get('evidence_dist_total') or 0
+                except Exception:
+                    pass
+            if _dist:
+                _scope = f"台账 {_dt} 条成功投递口径" if _dt else "以消息列表会话为准"
+                print(f"证据分布: strong {_dist.get('strong', 0)} | weak {_dist.get('weak', 0)}"
+                      f" | none {_dist.get('none', 0)}（{_scope}）")
 
         progress = load_serial_progress()
 
@@ -1437,7 +3155,18 @@ def step_finish():
         elif progress.get('fatal_stop'):
             print(f"停止原因: 致命错误 - {progress.get('fatal_reason', '')}")
         elif progress.get('target_met'):
-            print(f"停止原因: 投递目标达成")
+
+            try:
+                _live = check_delivery_target(PROGRESS_FILE, quiet=True)
+                _txt = (f"今日投递目标达成（今日 {_live.get('today_count', 0)} 份"
+                        f" / 日目标 {_live.get('target', DAILY_TARGET)} 份）"
+                        if _live.get('target_met') else
+                        f"上次运行记录目标达成（快照），今日尚未达标"
+                        f"（今日 {_live.get('today_count', 0)} 份"
+                        f" / 日目标 {_live.get('target', DAILY_TARGET)} 份）")
+            except Exception:
+                _txt = "投递目标达成"
+            print(f"停止原因: {_txt}")
         else:
             print(f"停止原因: 页面穷尽且无新关键词")
 
@@ -1452,6 +3181,83 @@ def step_finish():
 
 
 
+
+def _runtime_params_lines():
+
+
+
+
+
+    lines = []
+    try:
+        _gate = decision_schema.gate_mode()
+    except Exception:
+        _gate = 'unknown'
+    _gate_txt = {'off': 'off（不写审计，只做投递）',
+                 'shadow': 'shadow（写审计，不改判）',
+                 'enforce': 'enforce（审计不通过强制拒绝）'}.get(_gate, str(_gate))
+    lines.append(f"取证门      : {_gate_txt}")
+
+    try:
+        from scripts.profile_loader import get_profile as _gp
+        _prof = _gp() or {}
+    except Exception:
+        _prof = {}
+    _ep = _prof.get('evidence_poll') if isinstance(_prof.get('evidence_poll'), dict) else {}
+
+
+    try:
+        from scripts.deliver_engine import _DEFAULT_EVIDENCE_POLL as _EP_DEF
+    except Exception:
+        _EP_DEF = {"enabled": True, "rounds": 6, "interval": 0.8}
+    _ep_on = _ep.get('enabled', '默认开')
+    _ep_rounds = _ep.get('rounds', _EP_DEF.get('rounds'))
+    _ep_iv = _ep.get('interval', _EP_DEF.get('interval'))
+    lines.append(f"证据复采    : {_ep_on} | 轮次 {_ep_rounds} | 间隔 {_ep_iv}s")
+    _pc = _prof.get('pacing') if isinstance(_prof.get('pacing'), dict) else {}
+    lines.append(f"投递节奏    : {_pc.get('enabled', '默认开')} | "
+                 f"间隔 {_pc.get('min_gap', '默认4')}~{_pc.get('max_gap', '默认9')}s | "
+                 f"连投 {_pc.get('burst', '默认10')} 份长休")
+    return lines
+
+def _stop_block_lines(progress, target_check):
+
+
+
+
+
+
+
+    lines = []
+    code = progress.get('stop_reason')
+    if not code:
+        return lines
+    stale = False
+    if code == 'target_reached':
+        try:
+            stale = not target_check.get('target_met')
+        except Exception:
+            stale = False
+    lines.append("│")
+    if stale:
+        lines.append("├─ ⛔ 历史停机记录（已失效）──────────────")
+        lines.append(f"│ 原因码: {code}  · 该记录来自上一次运行，当日口径已重置")
+        lines.append(f"│ 当前: 今日已投递 {target_check.get('today_count', 0)} 份"
+                     f" / 日目标 {DAILY_TARGET} 份，未达标，可直接继续")
+        lines.append("│ 继续: python serial_loop.py --step next-batch（或 --step init 重置批次）")
+        return lines
+    lines.append("├─ ⛔ 停机状态 ────────────────────────────")
+    lines.append(f"│ 原因码: {code}")
+
+    lines.append(f"│ 说明: {stop_describe(code, progress.get('stop_detail', ''))}")
+    hint = stop_hint(code)
+    if hint:
+        lines.append(f"│ 建议: {hint}")
+    if stop_is_manual(code):
+        lines.append("│ 清除标记: python serial_loop.py --step init --ack-risk")
+    return lines
+
+
 def step_status():
 
     snap = ent.status_snapshot()
@@ -1462,7 +3268,9 @@ def step_status():
     target_check = check_delivery_target(PROGRESS_FILE)
 
     _stats = stats_core.compute(WORK_DIR)
-    stats_core.save_unified(_stats)
+
+
+    stats_core.save_unified(_stats, WORK_DIR)
     _cum = _stats["cumulative"]
     _ses = _stats["session"]
 
@@ -1479,9 +3287,22 @@ def step_status():
     print(f"v5.0 三层循环进度")
     print(f"{'='*60}")
     print(f"授权        : {snap['title']}（{snap['mode']}）")
+    for _line in _runtime_params_lines():
+        print(_line)
     print(f"适配数据      : {snap['plan_version'] or '未加载'}  来源 {snap['plan_source']}")
-    print(f"免费额度    : 今天 {snap['free_used_today']}/{snap['free_limit']} 份"
-          f"  首日 {snap['free_first_day']}")
+    _free_note = f"免费额度    : 今天 {snap['free_used_today']}/{snap['free_limit']} 份"
+    try:
+        _tj = stats_core.compute(WORK_DIR).get('today', {}) or {}
+        _eff_today = int(_tj.get('success_effective', _tj.get('success') or 0))
+        _raw_today = int(_tj.get('success') or 0)
+        if int(snap.get('free_used_today') or 0) != _eff_today:
+            _free_note += f"（授权侧计数；本地有效 {_eff_today} 份"
+            if _raw_today != _eff_today:
+                _free_note += f"，核验无会话 {_raw_today - _eff_today} 份未计入"
+            _free_note += "）"
+    except Exception:
+        pass
+    print(_free_note + f"  首日 {snap['free_first_day']}")
     if snap["wechat_id"]:
         print(f"联系方式    : {snap['wechat_id']}")
 
@@ -1520,60 +3341,106 @@ def step_status():
 
     print(f"│")
     print(f"├─ 投递目标 ──────────────────────────────")
-    print(f"│ 目标: {target_check['target']} 份")
-    print(f"│ 已投递(累计去重): {_cum['success']} 份  <- 与 投递汇总.html 同源")
+    _today = _stats.get('today') or {}
+    print(f"│ 日目标: {target_check['target']} 份（当天口径，跨天自动归零）")
+
+    try:
+        from scripts.profile_loader import get_daily_extra as _gde, DAILY_TARGET as _base_tgt
+        _extra = _gde()
+    except Exception:
+        _extra, _base_tgt = 0, target_check['target']
+    if _extra:
+        print(f"│ 临时配额: {_extra:+d} 份（基础 {_base_tgt} 份；只今天有效，次日自动失效）")
+        print(f"│   清除: python serial_loop.py --step init --extra 0")
+    print(f"│ 今日已投递: {_today.get('success_effective', _today.get('success', 0))} 份  <- 与 投递汇总.html 同源（不看授权侧计数）")
+    print(f"│ 今日剩余: {target_check['remaining']} 份")
+    print(f"│ 今日达标: {'是' if target_check['target_met'] else '否'}")
+    print(f"│ 累计去重成功: {_cum['success']} 份  <- 与 投递汇总.html 同源")
     print(f"│ 本次会话: {_ses['success']} 份")
     print(f"│ 失败(累计): {_cum['failed']} 份")
     print(f"│ 排除(累计): {_cum['rejected']} 份")
-    print(f"│ 剩余: {max(0, target_check['target'] - _cum['success'])} 份")
-    print(f"│ 达标: {'是' if _cum['success'] >= target_check['target'] else '否'}")
+    if _today.get('undated_success'):
+        print(f"│ 说明: 另有 {_today['undated_success']} 条历史成功记录无投递时间戳，"
+              f"不计入今日（仅升级前的旧数据会这样）")
     if _stats['conflicts']:
         print(f"│ 口径提示: {_stats['conflicts']} 条在两源状态冲突，已按 success>failed 取优")
     print(f"│ 统一台账: {stats_core.UNIFIED_FILE}")
+    _cv = _load_chat_verify()
+    if _cv:
+        print(f"│")
+
+
+        _rows_n = int(_cv.get('conversation_rows', 0) or 0)
+        if _rows_n <= 0:
+            print("│ 会话佐证: ⚠ 上次核验未读到任何会话行（采集失败），该结论无效，台账未按其修改")
+            print(f"│ 佐证时间: {_cv.get('checked_at', '(未核验)')}（无效）")
+        else:
+            print(f"│ 会话佐证: 核对 {_cv.get('total', 0)} 条 | 命中 {_cv.get('matched', 0)}"
+                  f" | 未命中 {_cv.get('missing', 0)} | 匿名未比中 {_cv.get('anonymous', 0)}")
+            _um = _cv.get('unmatched')
+            if _um:
+                print(f"│ 未能比对: {_um} 条（会话列表未加载完整，未判缺失）")
+            print(f"│ 佐证时间: {_cv.get('checked_at', '(未核验)')}")
+    _cd = _stats.get('chat_dist') or {}
+    if _cd:
+        print(f"│ 台账佐证四态: 已确认 {_cd.get('verified', 0)} | 弱送达 {_cd.get('weak', 0)}"
+              f" | 核验无会话 {_cd.get('missing', 0)} | 未核验 {_cd.get('unverified', 0)}")
+
+
+    _ep = _stats.get('evidence_pending') or {}
+    if _ep.get('pending_success'):
+        print(f"│ 页面刷新提示: 消息列表暂未刷出 {_ep.get('pending_success', 0)} 份"
+              f" | 其中今日 {_ep.get('today_open', 0)} 份"
+              f"（BOSS 页面刷新延迟，按成功计入，不计失败）")
 
 
     if progress.get('stop_reason'):
-        print(f"│")
-        print(f"├─ ⛔ 停机状态 ────────────────────────────")
-        print(f"│ 原因码: {progress['stop_reason']}")
-        print(f"│ 说明: {stop_describe(progress['stop_reason'], progress.get('stop_detail', ''))}")
-        _hint = stop_hint(progress['stop_reason'])
-        if _hint:
-            print(f"│ 建议: {_hint}")
-        if stop_is_manual(progress['stop_reason']):
-            print(f"│ 清除标记: python serial_loop.py --step init --ack-risk")
+        for _line in _stop_block_lines(progress, target_check):
+            print(_line)
     elif progress.get('fatal_stop'):
         print(f"│")
         print(f"├─ ⚠ 停止状态 ────────────────────────────")
         print(f"│ 致命停止: {progress.get('fatal_reason', '')}")
-    elif progress.get('target_met'):
+    elif target_check.get('target_met'):
         print(f"│")
-        print(f"├─ ★ 目标达成 ────────────────────────────")
-        print(f"│ 运行 --step finish 生成汇报")
+        print(f"├─ ★ 今日目标达成 ────────────────────────")
+
+
+        if os.path.exists(os.path.join(WORK_DIR, "投递汇总.html")):
+            print(f"│ 汇总已生成（_work/投递汇总.html）；如需追加份数: --step init --extra N")
+        else:
+            print(f"│ 运行 --step finish 生成汇报")
 
     print(f"└───────────────────────────────────────────")
 
 
-    if processed:
-        print(f"\n最近5条结果:")
-        for r in results[-5:]:
-            icon = '✓' if r.get('deliver_status') == 'success' else '✗' if r.get('decision') == 'REJECT' else '?'
-            print(f"  {icon} [{r['index']}] {r['title'][:25]} → {r['decision']} ({r.get('deliver_status', '')})")
+
+    _rows, _recent_total = _recent_result_rows(results)
+    if _rows:
+        print(f"\n最近{len(_rows)}条结果（滚存共 {_recent_total} 条）:")
+        for _line in _rows:
+            print(_line)
 
 
     print(f"\n★ 下一步建议:")
-    if progress.get('fatal_stop') or progress.get('target_met'):
+    if progress.get('fatal_stop'):
         print(f"  python serial_loop.py --step finish")
+    elif target_check.get('target_met'):
+
+
+        if os.path.exists(os.path.join(WORK_DIR, "投递汇总.html")):
+            print(f"  今日已收工，汇总见 _work/投递汇总.html")
+            print(f"  若要继续追加份数: python serial_loop.py --step init --extra N")
+        else:
+            print(f"  python serial_loop.py --step finish")
     elif total == 0:
         if is_exhausted():
             print(f"  python serial_loop.py --step evolve")
         else:
             print(f"  python serial_loop.py --step next-batch")
-    elif current < total and current not in processed:
-        print(f"  python serial_loop.py --step read --index {current}")
-    elif len(processed) < total:
-        next_idx = min(i for i in range(1, total+1) if i not in processed)
-        print(f"  python serial_loop.py --step read --index {next_idx}")
+    elif _next_pending_index(jobs, processed) is not None:
+        print(f"  python serial_loop.py --step read --index "
+              f"{_next_pending_index(jobs, processed)}")
     else:
 
         if is_exhausted():
@@ -1586,24 +3453,126 @@ def step_status():
 
 
 
+def step_doctor(tabs=False):
+
+
+
+
+
+
+    from scripts.webbridge_client import (list_zhipin_tabs as _lz, current_url as _cur,
+                                          same_page as _sp, get_target_tab as _gtt,
+                                          extract_jobs as _extract_jobs)
+
+    print("[诊断] ═══ BOSS 标签页一致性检查 ═══")
+    target = _gtt()
+    cur_url = _cur()
+    print(f"[诊断] session={SESSION}")
+    print(f"[诊断] 台账登记的目标页: {target or '（空, 未登记或已过期）'}")
+    print(f"[诊断] 当前活动页 URL: {cur_url[:120]}")
+    _cur_same = bool(target) and _sp(cur_url, target)
+    print(f"[诊断] 当前活动页与台账是否同页: {'是' if _cur_same else '否'}")
+    print("")
+
+    if not tabs:
+
+        if not target:
+            print("[诊断] ⚠ 台账无目标页, 各入口的 tab 一致性校验此刻不会生效, 建议先跑 init 重建")
+        elif not _cur_same:
+            print("[诊断] ⚠ 活动页已漂移(tab_drift), next-batch/read/decide/deliver 会被停机保护拦下")
+            print("[诊断]   需要清理请重跑 init: python scripts/serial_loop.py --step init")
+        else:
+            print("[诊断] 台账与活动页一致")
+        print("[诊断] 需要逐个标签页明细(tabId/url/同页/卡片数)请加 --tabs")
+        return _cur_same if target else False
+
+    zips = _lz()
+    if not zips:
+        print("[诊断] 未发现本 session 内的 BOSS 标签页")
+        return True
+
+    print(f"[诊断] session 内共发现 {len(zips)} 个 BOSS 标签页:")
+
+
+    _active_cards = _extract_jobs(session=SESSION)
+    _active_card_num = len(_active_cards) if _active_cards else 0
+    same_count = 0
+    diff_list = []
+    for t in zips:
+        tid = str(t.get("tabId", ""))
+        url = str(t.get("url", "") or "")
+        is_same = _sp(url, target)
+
+        card_num = _active_card_num if (cur_url and _sp(url, cur_url)) else "?"
+        on_page = "同页" if is_same else "异页"
+        if is_same:
+            same_count += 1
+        else:
+            diff_list.append((tid, url, card_num))
+        print(f"  [{on_page}] tabId={tid} | url={url[:80]} | 卡片数={card_num}")
+
+    print("")
+    print(f"[诊断] 结论: 与台账登记的同页 {same_count}/{len(zips)}, 异页 {len(diff_list)} 个")
+    if diff_list:
+        print(f"[诊断] ★ 异页标签页 {len(diff_list)} 个, 可能导致 evaluate/click/read 落到别的页。")
+        print("[诊断]   诊断命令不自动关闭标签页, 需要清理请重跑 init（会按台账目标页幂等清理残留 BOSS 页）:")
+        print("    python scripts/serial_loop.py --step init")
+        return False
+    return True
+
+
+
+
+
+
+
+SUMMARY_MIN_GAP = 600
+
+
+
+_FINISH_DONE = {'v': False}
+
 def _ensure_finish_on_exit():
+
+
+
+
+
+
+
+
 
     import os as _os
     import json as _json
+    if _FINISH_DONE.get('v'):
+        return
     try:
         progress_file = _os.path.join(WORK_DIR, 'stream_progress.json')
         report_file = _os.path.join(WORK_DIR, '投递汇总.html')
         if not _os.path.exists(progress_file):
             return
-        with open(progress_file, 'r', encoding='utf-8') as f:
+        with open(progress_file, 'r', encoding='utf-8-sig') as f:
             data = _json.load(f)
         has_records = bool(data.get('delivered') or data.get('failed'))
         if not has_records:
             return
-
-        if not _os.path.exists(report_file) or _os.path.getmtime(progress_file) > _os.path.getmtime(report_file):
+        if not _os.path.exists(report_file):
             print("[收尾] ═══ 自动生成投递汇总（atexit 兜底） ═══")
             build_report(progress_file, report_file)
+            return
+        if _os.getenv('BOSS_FORCE_SUMMARY') == '1':
+            build_report(progress_file, report_file)
+            return
+        gap = _os.path.getmtime(progress_file) - _os.path.getmtime(report_file)
+        if gap > SUMMARY_MIN_GAP:
+            print("[收尾] ═══ 自动生成投递汇总（本轮进度已明显变化） ═══")
+            build_report(progress_file, report_file)
+        elif gap < 0:
+
+
+            print("[收尾] 汇总页已是最新（本次运行已生成）")
+        else:
+            print("[收尾] 汇总页保持上一版（节流），最终版请执行 --step finish")
     except Exception:
         pass
 
@@ -1658,12 +3627,16 @@ def main():
     parser.add_argument("--step", required=True,
                         choices=['init', 'next-batch', 'build-queue', 'read', 'write-decision',
                                  'decide', 'evolve', 'navigate-search', 'add-keyword',
-                                 'finish', 'status', 'reset-failed'],
-                        help="执行步骤 (reset-failed: 归档并清除失败记录，让岗位重新可投)")
+                                 'finish', 'status', 'reset-failed', 'doctor', 'verify-chat'],
+                        help="执行步骤 (reset-failed: 归档并清除失败记录; doctor [--tabs]: B方案诊断)")
     parser.add_argument("--include-terminal", action="store_true",
                         help="reset-failed 时连终止态失败(重复投递/上限类)一起清除，慎用")
     parser.add_argument("--index", type=int, default=0,
                         help="处理第几条 (read/decide时需要)")
+    parser.add_argument("--indices", default="",
+                        help="read：一次读多条，如 1,3,5；每条落盘 current_jd_<N>.json 并只打印摘要")
+    parser.add_argument("--extra", type=int, default=None,
+                        help="init：今天临时加减投递目标（如 +11 传 11，0 传 0 清除）；不改 user_profile.json")
     parser.add_argument("--decision", default="",
                         help="AI决策 APPROVE/REJECT (write-decision时需要)")
     parser.add_argument("--reason", default="",
@@ -1682,6 +3655,12 @@ def main():
                         help="城市编码 (默认从 user_profile.json 读取)")
     parser.add_argument("--ack-risk", action="store_true", dest="ack_risk",
                         help="人工确认风控页/限流已解除，清除停机标记（仅 --step init 生效）")
+    parser.add_argument("--allow-incomplete", action="store_true", dest="allow_incomplete",
+                        help="write-decision：允许写入结构不完整的决策票(仅特殊场景)")
+    parser.add_argument("--tabs", action="store_true", dest="tabs",
+                        help="doctor：输出 session 内所有 BOSS 标签页的 tabId/url/同页判定结果/卡片数")
+    parser.add_argument("--force", action="store_true", dest="force",
+                        help="evolve：跳过推荐页穷尽门禁强制换关键词（调试用，正常流程不要加）")
     args = parser.parse_args()
 
 
@@ -1701,13 +3680,43 @@ def main():
 
 
 
-    if args.step not in ('finish', 'status'):
+    if args.step not in ('finish', 'status', 'verify-chat'):
         if args.step == 'init' and args.ack_risk:
             ack_stop('--ack-risk 人工确认')
         elif _halt_guard(f"--step {args.step}"):
             sys.exit(2)
 
     if args.step == 'init':
+
+        if getattr(args, 'extra', None) is not None:
+            try:
+                from scripts import profile_loader as _pl
+
+
+                _extra_in = int(args.extra)
+                _today_done = 0
+                if _extra_in > 0:
+                    try:
+                        from scripts import stats_core as _sc
+                        _tj = (_sc.compute() or {}).get("today") or {}
+                        _today_done = int(_tj.get("success_effective", _tj.get("success") or 0) or 0)
+                    except Exception:
+                        _today_done = 0
+                    _need = _today_done + _extra_in - int(_pl.DAILY_TARGET)
+                    if _need > _extra_in:
+                        _extra_in = _need
+                _e = _pl.set_daily_extra(_extra_in)
+                _eft = _pl.effective_daily_target()
+                if _e:
+                    if _today_done:
+                        print(f"[配额] 今天已投 {_today_done} 份，再追加 {int(args.extra)} 份 → "
+                              f"生效目标 {_eft} 份（次日自动失效）")
+                    else:
+                        print(f"[配额] 今天临时配额 {_e:+d} 份，生效目标 {_eft} 份（次日自动失效）")
+                else:
+                    print(f"[配额] 已清除临时配额，生效目标 {_eft} 份")
+            except Exception as _e2:
+                print(f"[配额] ⚠ 临时配额设置失败: {_e2}")
 
         if not step_init(args.city):
             sys.exit(1)
@@ -1719,18 +3728,28 @@ def main():
         step_build_queue(limit=args.index if args.index > 0 else 0)
 
     elif args.step == 'read':
-        if args.index < 1:
-            print("ERROR: --index 必须 >= 1")
-            sys.exit(1)
-        step_read(args.index)
+        _raw_idxs = (getattr(args, 'indices', '') or '').strip()
+        if _raw_idxs:
+            _idxs = [s.strip() for s in _raw_idxs.replace('，', ',').split(',') if s.strip()]
+            if not step_read_many(_idxs):
+                sys.exit(1)
+        else:
+            if args.index < 1:
+                print("ERROR: --index 必须 >= 1（或用 --indices 1,3,5 一次读多条）")
+                sys.exit(1)
+            step_read(args.index)
 
     elif args.step == 'write-decision':
         if not args.decision:
             print("ERROR: 需要 --decision 参数 (APPROVE/REJECT)")
             sys.exit(1)
-        step_write_decision(args.decision, args.reason,
-                            getattr(args, 'sub_json', ''), getattr(args, 'evidence_json', ''),
-                            getattr(args, 'sub_file', ''), getattr(args, 'evidence_file', ''))
+        if not step_write_decision(args.decision, args.reason,
+                                   getattr(args, 'sub_json', ''), getattr(args, 'evidence_json', ''),
+                                   getattr(args, 'sub_file', ''), getattr(args, 'evidence_file', ''),
+                                   getattr(args, 'allow_incomplete', False)):
+
+
+            sys.exit(1)
 
     elif args.step == 'decide':
         if args.index < 1:
@@ -1739,7 +3758,7 @@ def main():
         step_decide(args.index)
 
     elif args.step == 'evolve':
-        step_evolve(args.city)
+        step_evolve(args.city, force=getattr(args, 'force', False))
 
     elif args.step == 'navigate-search':
         if not args.keyword:
@@ -1756,8 +3775,19 @@ def main():
     elif args.step == 'reset-failed':
         step_reset_failed(include_terminal=getattr(args, 'include_terminal', False))
 
+    elif args.step == 'doctor':
+
+        if not step_doctor(tabs=getattr(args, 'tabs', False)):
+            sys.exit(1)
+
     elif args.step == 'finish':
         step_finish()
+
+    elif args.step == 'verify-chat':
+
+        if not step_verify_chat(limit=args.index if args.index > 0 else 0,
+                                force=getattr(args, 'force', False)):
+            sys.exit(1)
 
     elif args.step == 'status':
         step_status()

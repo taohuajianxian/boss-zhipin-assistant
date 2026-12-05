@@ -13,9 +13,11 @@
 import base64
 import json
 try:
-    from scripts.atomic_io import atomic_write_text, atomic_dump_json
+    from scripts.atomic_io import (
+        atomic_write_text, atomic_dump_json, atomic_load_json,
+    )
 except ImportError:
-    from atomic_io import atomic_write_text, atomic_dump_json
+    from atomic_io import atomic_write_text, atomic_dump_json, atomic_load_json
 
 import os
 import sys
@@ -119,10 +121,13 @@ def build_report(progress_file="stream_progress.json", output_path="投递汇总
         if not os.path.exists(progress_file):
             print(f"进度文件不存在: {progress_file}")
             return None
-        with open(progress_file, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-        delivered = data.get('delivered', [])
-        failed = data.get('failed', [])
+
+
+        data = atomic_load_json(progress_file, default={}, label="stream_progress")
+        if not isinstance(data, dict):
+            data = {}
+        delivered = data.get('delivered') or []
+        failed = data.get('failed') or []
 
     for _j in delivered:
         _j.setdefault('result', _j.get('detail') or 'success')
@@ -131,10 +136,42 @@ def build_report(progress_file="stream_progress.json", output_path="投递汇总
     total_failed = len(failed)
 
     session_note = ""
+    today_note = ""
     if _stats and _stats.get("session_available"):
         _s, _c = _stats["session"], _stats["cumulative"]
-        session_note = (f"本次会话投递 {_s['success']} 份 · "
-                        f"排除不匹配 {_s['rejected']} 份 · 累计去重 {_c['success']} 份")
+
+
+        _segs = [f"本次会话投递 {_s['success']} 份"]
+        if _s.get("rejected"):
+            _segs.append(f"排除不匹配 {_s['rejected']} 份")
+        _segs.append(f"累计去重 {_c['success']} 份")
+        session_note = " · ".join(_segs)
+
+
+    if _stats:
+        _today = _stats.get("today") or {}
+        _ep = _stats.get("evidence_pending") or {}
+        _parts = []
+        if _today.get("date"):
+
+
+            _eff = _today.get("success_effective", _today.get("success", 0))
+            _ghost = int(_today.get("ghost") or 0)
+            _line = f"{_today['date']} 当天有效投递 {_eff} 份"
+            if _ghost:
+                _line += f"（另有 {_ghost} 份核验无会话未计入）"
+            _parts.append(_line)
+        if _today.get("undated_success"):
+            _parts.append(f"另有 {_today['undated_success']} 条历史记录无投递时间戳（不计入当天）")
+        if _ep.get("pending_success"):
+            _parts.append(f"页面刷新提示 {_ep.get('pending_success', 0)} 份"
+                          f"（消息列表暂未刷出 {_ep.get('pending_open', 0)} 份）")
+        today_note = " · ".join(_parts)
+
+
+
+    _today_fail = int((( _stats or {}).get("today") or {}).get("failed") or 0)
+    fail_label = "投递失败" if (_today_fail or not total_failed) else "历史投递失败"
 
 
     industry_groups = {}
@@ -173,6 +210,9 @@ td {{ padding: 10px 8px; border-bottom: 1px solid #f8f8f8; }}
 tr:hover td {{ background: #fafafa; }}
 .tag {{ display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 12px; background: #e8f5e9; color: #2e7d32; }}
 .tag.fail {{ background: #fbe9e7; color: #c62828; }}
+.tag.weak {{ background: #fff8e1; color: #b26a00; }}
+.tag.missing {{ background: #fbe9e7; color: #c62828; }}
+.tag.none {{ background: #eceff1; color: #607d8b; }}
 .tip-section {{ background: #fff; border-radius: 8px; padding: 30px; text-align: center; box-shadow: 0 1px 3px rgba(0,0,0,0.1); margin-bottom: 20px; }}
 .tip-section h2 {{ font-size: 20px; margin-bottom: 12px; }}
 .tip-section p {{ color: #888; margin-bottom: 20px; }}
@@ -208,25 +248,42 @@ tr:hover td {{ background: #fafafa; }}
   </div>
   <div class="stats">
     <div class="stat-card"><div class="num">{total_delivered}</div><div class="label">成功投递（累计去重）</div></div>
-    <div class="stat-card fail"><div class="num">{total_failed}</div><div class="label">投递失败</div></div>
+    <div class="stat-card fail"><div class="num">{total_failed}</div><div class="label">{fail_label}</div></div>
     <div class="stat-card"><div class="num">{len(industry_groups)}</div><div class="label">覆盖行业</div></div>
   </div>
   {f'<p class="note">{session_note}</p>' if session_note else ''}
+  {f'<p class="note">{today_note}</p>' if today_note else ''}
   <div class="section">
     <h2>投递明细</h2>
 """
 
     if delivered:
         html += """    <table>
-      <thead><tr><th>#</th><th>岗位名称</th><th>公司</th><th>薪资</th><th>行业</th><th>结果</th></tr></thead>
+      <thead><tr><th>#</th><th>岗位名称</th><th>公司</th><th>薪资</th><th>行业</th><th>投递时间</th><th>佐证</th></tr></thead>
       <tbody>
 """
+
+
+        _STATE_LABEL = {"verified": "已确认", "weak": "弱送达",
+                        "missing": "无会话", "unverified": "未核验"}
+        _STATE_CLASS = {"verified": "tag", "weak": "tag weak",
+                        "missing": "tag missing", "unverified": "tag none"}
         for i, job in enumerate(delivered, 1):
+            _st = "unverified"
+            try:
+                from scripts import stats_core as _sc_row
+                _st = _sc_row.derive_chat_state(job)
+            except Exception:
+                _st = job.get("chat_state") or "unverified"
+            _label = _STATE_LABEL.get(_st, "未核验")
+            _cls = _STATE_CLASS.get(_st, "tag none")
+            _dt = (job.get("delivered_at") or "")[:16]
             html += (f'      <tr><td>{i}</td><td>{_esc(job.get("title",""))}</td>'
                      f'<td>{_esc(job.get("company",""))}</td>'
                      f'<td>{_esc(job.get("salary",""))}</td>'
                      f'<td>{_esc(job.get("industry",""))}</td>'
-                     f'<td><span class="tag">成功</span></td></tr>\n')
+                     f'<td>{_esc(_dt) or "-"}</td>'
+                     f'<td><span class="{_cls}">{_label}</span></td></tr>\n')
         html += "    </tbody>\n  </table>\n"
     else:
         html += '    <div class="empty">暂无投递记录</div>\n'
@@ -312,7 +369,7 @@ function copyActivate(){
 
     print(f"投递汇报已生成: {output_path}")
     print(f"  成功投递: {total_delivered} 份")
-    print(f"  投递失败: {total_failed} 份")
+    print(f"  {fail_label}: {total_failed} 份")
     print(f"  覆盖行业: {len(industry_groups)} 个")
 
     return output_path

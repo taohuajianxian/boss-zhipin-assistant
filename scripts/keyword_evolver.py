@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 
 
 
@@ -73,7 +73,7 @@ def load_page_state():
 
     if os.path.exists(PAGE_STATE_FILE):
         try:
-            with open(PAGE_STATE_FILE, 'r', encoding='utf-8') as f:
+            with open(PAGE_STATE_FILE, 'r', encoding='utf-8-sig') as f:
                 state = json.load(f)
 
                 default = _default_page_state()
@@ -86,14 +86,42 @@ def load_page_state():
 
 def save_page_state(state):
 
+
+
+
+
+    import datetime as _dt
+    try:
+        state["date"] = _dt.date.today().isoformat()
+    except Exception:
+        pass
     atomic_dump_json(PAGE_STATE_FILE, state, indent=2)
 
 
 def reset_page_state():
 
+
+
+
+
+
+
+    import datetime as _dt
+    _today = _dt.date.today().isoformat()
+    try:
+        _old = load_page_state() or {}
+    except Exception:
+        _old = {}
     state = _default_page_state()
+    if str(_old.get("date") or "") == _today:
+        for _k in ("tried_keywords", "keyword_yield", "evolved_keywords"):
+            _v = _old.get(_k)
+            if _v:
+                state[_k] = list(_v) if isinstance(_v, list) else dict(_v)
+    state["date"] = _today
     save_page_state(state)
-    print("[页面状态] 已重置")
+    print("[页面状态] 已重置" + ("（同日，保留已尝试关键词）"
+                                 if state.get("tried_keywords") else ""))
     return state
 
 
@@ -174,7 +202,7 @@ def evaluate_page_results():
 
     user_profile = {}
     if os.path.exists(USER_PROFILE_FILE):
-        with open(USER_PROFILE_FILE, 'r', encoding='utf-8') as f:
+        with open(USER_PROFILE_FILE, 'r', encoding='utf-8-sig') as f:
             user_profile = json.load(f)
 
     predefined_keywords = user_profile.get('search_keywords', [])
@@ -209,6 +237,46 @@ def evaluate_page_results():
     return result
 
 
+def record_keyword_yield(keyword, total, deliverable):
+
+
+
+
+
+
+
+
+
+
+
+    try:
+        state = load_page_state()
+        kw = (keyword or state.get('current_keyword') or '').strip()
+        if not kw:
+            return
+        rec = state.setdefault('keyword_yield', {}).setdefault(kw, {})
+        rec['total'] = int(rec.get('total') or 0) + int(total or 0)
+        rec['deliverable'] = int(rec.get('deliverable') or 0) + int(deliverable or 0)
+        rec['at'] = time.strftime('%Y-%m-%d %H:%M:%S')
+        save_page_state(state)
+    except Exception as e:
+        print(f"[进化] ⚠ 产出比记录失败(不影响主流程): {e}")
+
+
+def keyword_yield_score(keyword, state=None):
+
+    try:
+        state = state or load_page_state()
+        rec = (state.get('keyword_yield') or {}).get(keyword) or {}
+        total = int(rec.get('total') or 0)
+        dv = int(rec.get('deliverable') or 0)
+        if total <= 0:
+            return False, 0.0
+        return (total >= 8 and dv == 0), (dv / float(total))
+    except Exception:
+        return False, 0.0
+
+
 def get_next_keyword():
 
 
@@ -224,7 +292,7 @@ def get_next_keyword():
 
     user_profile = {}
     if os.path.exists(USER_PROFILE_FILE):
-        with open(USER_PROFILE_FILE, 'r', encoding='utf-8') as f:
+        with open(USER_PROFILE_FILE, 'r', encoding='utf-8-sig') as f:
             user_profile = json.load(f)
 
     predefined = user_profile.get('search_keywords', [])
@@ -233,9 +301,29 @@ def get_next_keyword():
 
     all_candidates = predefined + evolved
 
-    for kw in all_candidates:
-        if kw not in tried:
-            return kw
+
+    untried = [kw for kw in all_candidates if kw not in tried]
+    usable, barren = [], []
+    for kw in untried:
+        _is_barren, _ratio = keyword_yield_score(kw, state)
+        if _is_barren:
+            barren.append(kw)
+        else:
+            usable.append((kw, _ratio))
+    if barren:
+        print(f"[进化] ⚠ 跳过 {len(barren)} 个零产出关键词（跑过但一条可投都没有）: "
+              f"{', '.join(barren[:5])}")
+    _unknown = [kw for kw, _r in usable if kw not in (state.get('keyword_yield') or {})]
+    _known = sorted([(kw, _r) for kw, _r in usable
+                     if kw in (state.get('keyword_yield') or {})],
+                    key=lambda x: x[1], reverse=True)
+    ordered = _unknown + [kw for kw, _r in _known]
+    if _known:
+        print("[进化] 历史产出比排序: " + ", ".join(
+            f"{kw}({r*100:.0f}%)" for kw, r in _known[:5]))
+
+    if ordered:
+        return ordered[0]
 
     return None
 
@@ -304,6 +392,9 @@ def navigate_to_search(keyword, city_code=_PROFILE_CITY):
     print(f"[搜索] 导航到搜索结果页: {keyword}")
     print(f"[搜索] URL: {url}")
 
+
+    from scripts.webbridge_client import clear_target_tab, set_target_tab, evaluate as _ev
+    clear_target_tab()
 
     _ok, _tid, _turl, _detail = ensure_active_tab_ex(cleanup=True)
     if not _ok:

@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 
 
 
@@ -22,9 +22,9 @@
 
 import json
 try:
-    from scripts.atomic_io import atomic_dump_json
+    from scripts.atomic_io import atomic_dump_json, atomic_load_json
 except ImportError:
-    from atomic_io import atomic_dump_json
+    from atomic_io import atomic_dump_json, atomic_load_json
 
 import http.client
 import time
@@ -129,24 +129,53 @@ def parse_salary_min(s):
 
 
 
+def _is_port_in_use_error(exc):
+
+    try:
+        import errno as _errno
+        if isinstance(exc, OSError) and getattr(exc, "winerror", None) == 10048:
+            return True
+        return isinstance(exc, OSError) and exc.errno == _errno.EADDRINUSE
+    except Exception:
+        return False
+
+
 def api(action, args=None, session=SESSION, host=DEFAULT_HOST, port=DEFAULT_PORT, timeout=DEFAULT_TIMEOUT):
+
+
+
+
+
 
     if args is None:
         args = {}
     last_error = None
     for attempt in range(MAX_RETRIES):
+        conn = None
         try:
             conn = http.client.HTTPConnection(host, port, timeout=timeout)
             body = json.dumps({"action": action, "args": args, "session": session}).encode("utf-8")
-            conn.request("POST", "/command", body=body, headers={"Content-Type": "application/json"})
+            headers = {"Content-Type": "application/json", "Connection": "close"}
+            conn.request("POST", "/command", body=body, headers=headers)
             resp = conn.getresponse()
             data = json.loads(resp.read().decode("utf-8"))
-            conn.close()
             return data
         except Exception as e:
             last_error = e
             if attempt < MAX_RETRIES - 1:
-                time.sleep(RETRY_DELAY)
+                if _is_port_in_use_error(e):
+
+                    backoff = RETRY_DELAY * (2 ** attempt)
+                    print("[webbridge] 端口占用(10048), {0}s 后退避重试({1}/{2})".format(backoff, attempt+1, MAX_RETRIES))
+                    time.sleep(backoff)
+                else:
+                    time.sleep(RETRY_DELAY)
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
     raise last_error
 
 
@@ -270,6 +299,195 @@ _RESIDUE_JS = """
     return String(n);
 })()
 """ % json.dumps(_POPUP_SELECTORS)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+CHAT_BLOCK_SELECTOR = '.chat-block-dialog'
+
+
+CHAT_BLOCK_PATTERNS = [
+    '工作经历不匹配',
+    '工作经历与该岗位要求不匹配',
+    '与该岗位要求不匹配',
+    '得到回复的概率较低',
+    '建议您选择其他职位沟通',
+]
+
+
+_CHAT_BLOCK_CLOSE_TEXTS = ['知道了', '我知道了', '明白了', '关闭', '返回']
+
+_CHAT_BLOCK_PROBE_JS = """
+(function(){
+    var d = document.querySelector('%s');
+    if (!d) return 'none';
+    var r = d.getBoundingClientRect();
+    var s = window.getComputedStyle(d);
+    if (r.width <= 0 || r.height <= 0 || s.display === 'none' || s.visibility === 'hidden') return 'none';
+    return (d.innerText || '').replace(/\\s+/g, ' ').substring(0, 200);
+})()
+""" % CHAT_BLOCK_SELECTOR
+
+_CHAT_BLOCK_DISMISS_JS = """
+(function(){
+    var d = document.querySelector('%s');
+    if (!d) return 'not_found';
+    var closeTexts = %s;
+    function visible(el){
+        if (!el) return false;
+        var r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return false;
+        var s = window.getComputedStyle(el);
+        return s.display !== 'none' && s.visibility !== 'hidden';
+    }
+    // ① 优先点关闭图标
+    var icons = d.querySelectorAll('.dialog-close, .icon-close, .close, [class*=close-btn], [class*=icon-close]');
+    for (var i = 0; i < icons.length; i++) {
+        if (visible(icons[i])) { icons[i].click(); return 'clicked:close-icon'; }
+    }
+    // ② 再点关闭语义按钮（不含「继续沟通 / 仍要沟通」）
+    var els = d.querySelectorAll('a, button, .btn, span, div');
+    for (var j = 0; j < els.length; j++) {
+        var el = els[j];
+        if (el.children.length > 0) continue;
+        var t = (el.textContent || '').trim();
+        if (closeTexts.indexOf(t) >= 0 && visible(el)) {
+            el.click();
+            return 'clicked:text:' + t;
+        }
+    }
+    // ③ 兜底：直接摘除该节点（纯前端清理，不向平台提交任何动作）
+    if (d.parentNode) { d.parentNode.removeChild(d); return 'removed:dom'; }
+    return 'not_found';
+})()
+""" % (CHAT_BLOCK_SELECTOR, json.dumps(_CHAT_BLOCK_CLOSE_TEXTS, ensure_ascii=False))
+
+
+
+
+
+_CHAT_BLOCK_FORCE_JS = """
+(function(){
+    var d = document.querySelector('%s');
+    if (!d) return 'not_found';
+    var parent = d.parentNode;
+    var removed = false;
+    try { if (parent) { parent.removeChild(d); removed = true; } } catch(e) {}
+    try {
+        if (parent && parent !== document.body) {
+            var cls = (parent.className || '').toString();
+            var txt = (parent.innerText || '').trim();
+            if (/dialog|mask|layer|popup|modal/i.test(cls) && txt === '' && parent.parentNode) {
+                parent.parentNode.removeChild(parent);
+            }
+        }
+    } catch(e) {}
+    try {
+        var masks = document.querySelectorAll('.dialog-layer, .boss-dialog-mask, .mask-layer, [class*=dialog-mask], [class*=overlay-mask]');
+        for (var i = 0; i < masks.length; i++) {
+            var el = masks[i];
+            var r = el.getBoundingClientRect();
+            var s = window.getComputedStyle(el);
+            if (r.width > 300 && r.height > 300 && s.display !== 'none'
+                && s.pointerEvents !== 'none' && !(el.innerText || '').trim()) {
+                if (el.parentNode) el.parentNode.removeChild(el);
+            }
+        }
+    } catch(e) {}
+    return removed ? 'removed:dom' : 'not_found';
+})()
+""" % CHAT_BLOCK_SELECTOR
+
+
+def chat_block_state(session=SESSION):
+
+
+
+
+
+    try:
+        raw = evaluate(_CHAT_BLOCK_PROBE_JS, session=session)
+    except TypeError:
+        raw = evaluate(_CHAT_BLOCK_PROBE_JS)
+    except Exception:
+        return False, ""
+    if not raw or raw == 'none':
+        return False, ""
+    hit = any(p in raw for p in CHAT_BLOCK_PATTERNS)
+    return hit, raw
+
+
+def _eval_safe(js, session=SESSION):
+
+    try:
+        return evaluate(js, session=session)
+    except TypeError:
+        try:
+            return evaluate(js)
+        except Exception:
+            return ''
+    except Exception:
+        return ''
+
+
+def _block_gone_stable(session=SESSION, hold=2, interval=0.2):
+
+
+
+
+
+
+    for _ in range(max(1, hold)):
+        time.sleep(interval)
+        present, _ = chat_block_state(session=session)
+        if present:
+            return False
+    return True
+
+
+def dismiss_chat_block(session=SESSION, attempts=3, poll_rounds=4, poll_interval=0.15,
+                       hold=2, hold_interval=0.2):
+
+
+
+
+
+
+
+
+
+
+
+
+    present, _ = chat_block_state(session=session)
+    if not present:
+        return 'not_found'
+    last = ''
+    for i in range(max(1, attempts)):
+        js = _CHAT_BLOCK_FORCE_JS if i > 0 else _CHAT_BLOCK_DISMISS_JS
+        act = _eval_safe(js, session=session) or 'not_found'
+        last = act
+        gone = True
+        for _ in range(max(1, poll_rounds)):
+            time.sleep(poll_interval)
+            present, _ = chat_block_state(session=session)
+            if not present:
+                break
+            gone = False
+        if gone and _block_gone_stable(session=session, hold=hold, interval=hold_interval):
+            return '%s|verified' % act
+    return '%s|still_present' % (last or 'unknown')
 
 
 def popup_residue(session=SESSION):
@@ -469,9 +687,16 @@ class ProgressManager:
         self.data = {"delivered": [], "failed": []}
 
     def load(self):
-        if os.path.exists(self.filepath):
-            with open(self.filepath, 'r', encoding='utf-8') as f:
-                self.data = json.load(f)
+
+
+
+
+
+
+
+        _data = atomic_load_json(self.filepath, default=None, label="stream_progress")
+        if isinstance(_data, dict):
+            self.data = _data
         return self
 
     def save(self):
@@ -533,6 +758,8 @@ class ProgressManager:
             'salary': job.get('salary', ''),
             'industry': job.get('industry', ''),
             'result': 'success',
+
+            'delivered_at': time.strftime('%Y-%m-%d %H:%M:%S'),
         })
 
     def add_failed(self, job_id, job, reason):
@@ -542,6 +769,7 @@ class ProgressManager:
             'company': job.get('company', ''),
             'result': 'fail',
             'reason': reason,
+            'attempt_at': time.strftime('%Y-%m-%d %H:%M:%S'),
         })
 
     @property
@@ -670,16 +898,54 @@ def list_zhipin_tabs(session=SESSION):
     return [t for t in _tabs_raw(session) if "zhipin.com" in _tab_url(t)]
 
 
-def set_target_tab(url, session=None):
+def _tab_state_run_id():
+
+    return "%s_%s" % (SESSION, time.strftime("%Y%m%d%H%M%S"))
+
+
+def _tab_state_ttl():
+
+    return 43200
+
+
+def _target_tab_expired(rec):
 
     try:
+        updated = rec.get("updated", "") or ""
+        if not updated:
+            return False
+
+        for fmt in ("%Y-%m-%d %H:%M:%S",):
+            try:
+                dt = datetime.strptime(updated, fmt)
+                ttl = int(rec.get("ttl") or _tab_state_ttl())
+                return (datetime.now() - dt).total_seconds() > ttl
+            except Exception:
+                continue
+        return True
+    except Exception:
+        return True
+
+
+def set_target_tab(url, session=None, record_target=True):
+
+
+
+
+
+
+
+    if not record_target:
+        return True
+    try:
         os.makedirs(_TAB_STATE_DIR, exist_ok=True)
-
-
-
-        atomic_dump_json(_TAB_STATE_FILE,
-                         {"url": str(url or ""), "session": session or SESSION,
-                          "updated": datetime.now().strftime("%Y-%m-%d %H:%M:%S")})
+        atomic_dump_json(_TAB_STATE_FILE, {
+            "url": str(url or ""),
+            "session": session or SESSION,
+            "updated": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "run_id": _tab_state_run_id(),
+            "ttl": _tab_state_ttl(),
+        })
         return True
     except Exception as e:
         print("[tab] 目标页台账写入失败: {0}".format(e))
@@ -695,19 +961,24 @@ def get_target_tab(session=None):
 
 
 
+
     try:
-        with open(_TAB_STATE_FILE, "r", encoding="utf-8") as f:
+        with open(_TAB_STATE_FILE, "r", encoding="utf-8-sig") as f:
             rec = json.load(f) or {}
     except Exception:
         return ""
     rec_session = rec.get("session")
     if session and rec_session and str(rec_session) != str(session):
         return ""
+    if _target_tab_expired(rec):
+        print("[tab] 目标页台账已过期(run_id=%s)，自动失效" % rec.get("run_id"))
+        clear_target_tab(session=session)
+        return ""
     return str(rec.get("url") or "")
 
 
-def clear_target_tab():
-    set_target_tab("")
+def clear_target_tab(session=None):
+    set_target_tab("", session=session, record_target=True)
 
 
 def close_extra_zhipin_tabs(keep_tab_id="", session=SESSION, keep_url=""):
@@ -746,7 +1017,8 @@ def close_extra_zhipin_tabs(keep_tab_id="", session=SESSION, keep_url=""):
 
 
 def ensure_active_tab_ex(session=SESSION, timeout_wait=10, expect_url=None,
-                         require_cards=False, cleanup=True, min_cards=1):
+                         require_cards=False, cleanup=True, min_cards=1, record_target=True):
+
 
 
 
@@ -832,7 +1104,7 @@ def ensure_active_tab_ex(session=SESSION, timeout_wait=10, expect_url=None,
 
 
                 print("[tab] 目标页已失效，重绑当前页: {0}".format(loc))
-                set_target_tab(loc, session)
+                set_target_tab(loc, session=session, record_target=record_target)
 
 
         if require_cards:
@@ -846,8 +1118,10 @@ def ensure_active_tab_ex(session=SESSION, timeout_wait=10, expect_url=None,
                 return False, target_id, loc, "empty_list: 未渲染岗位卡片(卡片数={0})".format(n)
 
 
-        if not expect:
-            set_target_tab(loc, session)
+        if not expect and record_target:
+            set_target_tab(loc, session=session, record_target=True)
+        elif not expect:
+            print("[tab] 无预期页且 record_target=False，跳过反写台账")
         return True, target_id, loc, ""
     except Exception as e:
         return False, "", "", "ensure_error: {0}".format(e)

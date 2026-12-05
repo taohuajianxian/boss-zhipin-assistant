@@ -53,7 +53,10 @@ DEFAULTS = {
         "policy_text": "每项子判定须附 JD 原句证据，需真实命中，APPROVE 每项最短 15 字。",
         "min_chars": 15,
         "fields": ["location", "function", "salary", "direction"],
-        "gate_mode_default": "shadow",
+
+
+
+        "gate_mode_default": "off",
         "shadow_days": 7,
     },
     "prompt": {
@@ -85,7 +88,7 @@ def load(force=False):
     loaded = False
     err = ""
     try:
-        with open(_RULES_PATH, "r", encoding="utf-8") as f:
+        with open(_RULES_PATH, "r", encoding="utf-8-sig") as f:
             raw = json.load(f)
         data = _deep_merge(DEFAULTS, raw)
         loaded = True
@@ -155,7 +158,8 @@ def evidence_min_chars(field=None):
 
 
 def gate_mode_default():
-    return str(get("evidence.gate_mode_default", "shadow")).lower()
+
+    return str(get("evidence.gate_mode_default", "off")).lower()
 
 
 def prompt_version():

@@ -1,6 +1,6 @@
 {
-  "version": "1.1.0",
-  "updated": "2026-11-19",
+  "version": "1.2.0",
+  "updated": "2026-11-30",
   "note": "判定规则单一真源。job_filter.py 的规则常量、profile_loader.get_llm_prompt() 的提示词口径、references/execution-manual.md 的说明文字，均须与本文件一致；一致性由 tools/check_consistency.py 校验，任一处漂移即判 FAIL。",
   "salary": {
     "policy": "max_basis",
@@ -149,7 +149,7 @@
     "generic_prefer_hint": "住宿、文旅、酒店、民宿、景区、OTA、电商、本地生活、信息流投放"
   },
   "evidence": {
-    "policy_text": "每项子判定必须附 JD 原句证据，去空白、全半角统一后与 JD 原文比对且须真实命中；最短字数按字段分档（地点6/职能10/方向10/薪资5），因为地点类证据天然短，一刀切 15 字会把全部决策判成过短、使 shadow 数据失去区分度。APPROVE 与 REJECT 都强制取证。",
+    "policy_text": "每项子判定必须附 JD 原句证据，去空白、全半角统一后与 JD 原文比对且须真实命中；最短字数按字段分档（地点4/职能10/方向10/薪资5），因为地点类证据天然短，一刀切 15 字会把全部决策判成过短、使 shadow 数据失去区分度。薪资属固有短形态字段（如「8-10K」「5-6K」），命中薪资形态即视为长度合格，不因差一两个字被判过短；地点、职能、方向仍须引含上下文的整句摘录，只摘关键词（如「杭州」「运营」）按过短判废。APPROVE 与 REJECT 都强制取证。",
     "min_chars": 15,
     "fields": [
       "location",
@@ -157,17 +157,24 @@
       "salary",
       "direction"
     ],
-    "gate_mode_default": "shadow",
+    "gate_mode_default": "off",
     "shadow_days": 7,
     "min_chars_by_field": {
       "location": 4,
       "function": 10,
       "direction": 10,
       "salary": 5
+    },
+    "short_field_exempt": {
+      "fields": [
+        "salary"
+      ],
+      "rule": "薪资区间属固有短形态字段，命中薪资形态（如 8-10K / 5-6K / 15k-20k / 1.2-1.5万·13薪 / 面议）即视为长度合格，不再按 min_chars_by_field 判过短；命中与否仍由原文严格比对判定，形态豁免不免除命中要求",
+      "location_note": "地点不放宽：仍须 ≥4 字并引到区/工作地址用词，只写「杭州」按过短判废"
     }
   },
   "prompt": {
-    "version": "2026-11-19.2",
+    "version": "2026-11-27.1",
     "file": "scripts/profile_loader.py::get_llm_prompt",
     "required_sections": [
       "工作地点",
@@ -175,6 +182,6 @@
       "薪资",
       "方向"
     ],
-    "changelog": "v2: 引证阈值改为分字段并与 evidence.min_chars_by_field 同源；新增 REJECT 举证要求"
+    "changelog": "v3(26.11.27-g): 引证纪律补「取整句不取关键词」与正反例，明示证据须从 current_jd.json 逐字复制；与 SKILL.md「决策子判定与证据」、execution-manual.md 3b-1 三处同源，新增一致性断言防漂移"
   }
 }

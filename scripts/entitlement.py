@@ -106,6 +106,27 @@ def _safe_endpoint() -> str:
         return ""
 
 
+
+
+TRANSIENT_STATUS = {408, 425, 429}
+
+
+def _is_transient_failure(status: int, obj) -> bool:
+
+    if status == 0:
+        return True
+    if status in TRANSIENT_STATUS or 500 <= int(status or 0) < 600:
+        return True
+    if isinstance(obj, dict):
+
+        if obj.get("retryable") is True or obj.get("degraded") is True:
+            return True
+
+        if obj.get("ok") is False and (obj.get("error") or obj.get("reason")):
+            return False
+    return False
+
+
 def refresh_license(license_data: dict):
 
 
@@ -121,6 +142,9 @@ def refresh_license(license_data: dict):
         return None, (obj or {}).get("error", "网络不可达"), license_data
     if status != 200 or not isinstance(obj, dict) or not obj.get("ok"):
         reason = (obj or {}).get("error") or (obj or {}).get("reason") or f"HTTP {status}"
+        if _is_transient_failure(status, obj):
+
+            return None, f"授权服务器暂时不可用（{reason}）", license_data
         return False, reason, license_data
     lic = obj.get("license") or {}
     merged = {
