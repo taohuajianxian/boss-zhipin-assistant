@@ -1,12 +1,12 @@
----
+﻿---
 name: boss-zhipin-deliver
 slug: boss-zhipin-assistant
 displayName: BOSS直聘自动化投递
-version: 26.12.05-k
+version: "26.12.08-e"
 description: BOSS直聘自动化投递技能。在已登录的 Chrome 上接管职位搜索与推荐页，按你填写的求职方向、城市、薪资下限与岗位画像逐条读取 JD 并做语义判断，符合的自动投递并跟踪结果，结束时生成 HTML 投递汇总。浏览器操作依赖 Kimi WebBridge（端口 10086），全程固定在本会话独立标签页（按标签页 ID 绑定、读 JD 与每次投递前校验落点、多余 BOSS 标签页自动清理），不抢占你正在看的页面。
 summary: BOSS直聘自动化投递：在你已登录的 Chrome 上按求职方向、城市、薪资下限与岗位画像逐条读取 JD 做语义判断，符合的自动投递并跟踪结果，结束时生成 HTML 投递汇总。全程固定独立标签页并校验落点，不抢占你正在看的页面。
 metadata:
-  version: "26.12.05-k"
+  version: "26.12.08-e"
 ---
 
 # BOSS直聘自动化投递 Skill
@@ -55,8 +55,8 @@ metadata:
 | `user_name` | string | 否 | 姓名，用于账户匹配与汇报 |
 | `role_summary` / `experience` | string | 否 | 角色概述与经验，供判断参考 |
 | `prefer_no_big_company` | boolean | 否 | 是否排除大厂（已上市 / 2000 人以上） |
-| `prefer_no_headhunter` | boolean | 否 | 是否排除猎头岗位 |
-| `c_exclude` / `t_exclude` | string[] | 否 | 自定义公司名 / 标题排除词，不填走内置通用默认 |
+| `prefer_no_headhunter` | boolean | 否 | 是否按公司名排除猎头 / 招聘代理（猎头、猎聘、人才服务、人才中介、RPO、招聘服务）。`true`（默认）命中即拒；`false` 不按公司名拒，交语义层按 JD 判断。属个人口味项，按需改 |
+| `c_exclude` / `t_exclude` | string[] | 否 | 自定义公司名 / 标题排除词，不填走内置通用默认（通用人力中介：人力资源、人力、劳务、外包服务、众包 始终硬排） |
 
 城市编码获取：打开 `https://www.zhipin.com/`，顶部切换目标城市，地址栏 `...?city=XXXXXX` 中的数字即为 `city_code`。
 
@@ -78,6 +78,90 @@ python scripts/serial_loop.py --step reset-failed  # 清掉可重试失败，让
 ```
 
 查看进度：`python scripts/serial_loop.py --step status`
+
+### 个人标准与通用默认剥离（26.12.08-e）
+
+送审驳回：分发包里有两处把作者个人测试标准当成所有买家的默认，买家无从关闭。本版把这两处从通用默认里摘出去。
+
+| 项 | 旧（错误做法） | 新 |
+|---|---|---|
+| 非目标行业硬排 | `job_filter.py` 里 `OFF_DIRECTION_WORDS` 写死 20 个行业词，命中即 REJECT，买家只能忍 | 删除该常量；改读画像字段 `off_direction_words`（选填，代码默认空 = 完全不按行业硬排）。示例清单只放 `user_profile.example.json`，作者自用清单只留在 `user_profile.json`。判定仍查 标题 + 公司名 + 行业 三字段 |
+| 6K 隐含薪资底线 | 画像 `min_salary_k=0`（不限）时代码仍按 6K 判「薪资明显偏低」 | 删除 `SALARY_STRUCT_FLOOR_K`；恢复 `-k` 原口径：画像不填门槛 = 真的不限，无任何隐含底线 |
+| 2K 薪资余量 | 26.12.08-c 把「上限越线不足 2K 即拒」写死在代码里，对所有买家生效 | 改为画像字段 `salary_headroom_k`（默认 0 = 不启用）；只有画像显式配置时才生效，rule 仍为 `薪资勉强达标` |
+| 会所/空间运营放宽 | 只写在 `rules.json` 的 `direction` 段，全工程无人读取，实际不生效 | 从发货 `rules.json` 删除；以后属个人方向偏好的写进买家自己的画像 `core_prefer / generic_prefer`，不落通用规则 |
+| 关键规则零触发检查 | `CRITICAL_RULES` 常量含「非目标行业」「薪资明显偏低」 | 改为 `critical_rules(profile)` 动态生成：只有画像配了 `off_direction_words` 才要求「非目标行业」必须触发，避免买家没配时误报异常 |
+| run_lock 信号处理 | `_LOCKS` 恒空（`RunLock` 没登记），SIGINT/SIGTERM 下 `_release_all()` 空转；且 handler 里 `raise_signal` 重发信号，绕过 atexit/finally | `RunLock.__init__` 登记进 `_LOCKS`、`release()` 注销；handler 释放锁后不再重发信号，改 `raise SystemExit(128+signum)`，让 atexit / finally 正常执行 |
+
+同步：`job_filter.py` 头部注释、5.5 行业黑名单说明、8.5/8.6 段注释、`profile_loader.py` 未填门槛告警文案均改为新口径（不再提「结构底线兜底」）。
+
+验证（源码树 `python -m pytest tests -q`）：
+
+| 项 | 实测 |
+|---|---|
+| 全量 | `764 passed`（0 failed）。算式可核对：上一版基线 `711` + 新文件 `tests/test_261208e_struct_cleanup.py` `49` 例 + `tests/test_261208c_level_field_salary.py` 补的 `4` 例 = `764` |
+| 画像开关关闭（默认） | `宠物医院新媒体运营` → `PASS`，不再被行业硬排 |
+| 画像开关打开（`off_direction_words=["宠物"]`） | 同一张卡 → `REJECT`，rule `非目标行业`，reason 点出「宠物」 |
+| 画像不填薪资下限 | `4-5K / 5-6K / 5-9K` 均不判「薪资明显偏低」，也不判「薪资门槛」 |
+| 画像显式门槛 6K | `4-5K` → `REJECT` rule `薪资门槛`；`5-6K` → `REVIEW` rule `薪资可谈`（原口径不变） |
+| 源码层扫描 | `scripts/*.py` 内 20 个个人标准词 0 命中；`OFF_DIRECTION_WORDS`、`SALARY_STRUCT_FLOOR_K` 均已不存在 |
+| run_lock 真进程实测（修复后） | 子进程 `acquire("decide")` 建真锁 → `signal.raise_signal(SIGINT)`（与 Ctrl-C 同一 handler）：`_LOCKS=1`、锁文件已生成 → 退出码 `130`、无 `STILL_ALIVE`、锁文件已删除；`release()` 后 `_LOCKS` 归零 |
+| run_lock 对照（修复前旧版） | 同一脚本跑 `_bak/run_copy_20261208_2032` 旧版：`_LOCKS=0`、SIGINT 后**锁文件残留 `run.lock`**、退出码 `3` —— 即送审指出的空转问题确实存在，本版已消除 |
+
+### 猎头排除改为画像开关（26.12.08-d）
+
+「不投猎头岗」是买家口味，不是通用规则 —— 有人就靠猎头渠道拿 offer。原先把猎头 / 猎聘 / 人才服务 / 人才中介 / RPO / 招聘服务
+写死在 `job_filter.py` 的公司名硬排除里，等于分发包替所有买家做了决定，且买家只能追加排除、无法放开。
+
+| 项 | 改动 |
+|---|---|
+| 词表拆分 | `C_EXCLUDE_COMPANY` 只留通用人力中介（人力资源 / 人力 / 劳务 / 外包服务 / 众包）；新增 `C_HEADHUNTER_COMPANY` 收猎头 / 招聘代理线 |
+| 判定归属 | 新增规则 5.1：`prefer_no_headhunter` 为 true（默认，缺键同 true）时命中 `C_HEADHUNTER_COMPANY` 判 REJECT，`rule="猎头排除（画像开关）"`；为 false 时不在公司名这层拒，交语义层按 JD 原文判断 |
+| 兼容 | 老画像没有该键 → 按 true 处理，行为与旧版一致；`c_exclude` 自定义追加词照旧生效 |
+| 文档 | `user_profile.example.json` 增加开关说明键，SKILL.md 字段表、执行手册 3b 口径同步 |
+
+验证：新增 20 条回归用例（开 / 关 / 缺键 / 通用中介不受开关影响 / 自定义词仍生效），用例文件 `tests/test_261208d_headhunter_switch.py`；同版另加 `tests/test_261208d_navigate_pool_gate.py`（450 门禁 6 例）。全量 `711 passed`。
+
+### 级别与薪资口径收紧（26.12.08-c）
+
+20 份真投复盘，除城市字段外还暴露两类口径问题：级别/职能错配被投出去，以及低薪岗白读 JD。
+
+| 问题 | 现象 | 修正 |
+|---|---|---|
+| 级别错配（P1） | 「品牌副总监」「品牌总监」按「品牌」字样放行，实为总监级，与画像经验错配，对方不会回音 | 新增 `LEVEL_MISMATCH`（总监/副总/总经理/合伙人/首席等），命中降 REVIEW 且 `reason` 写明「级别偏高」 |
+| 零售现场执行岗（P1） | 「商场营运专员/主管」被当业务运营投出去，实为卖场巡场/督导/店务执行岗 | 新增 `FIELD_EXEC`（商场营运 / 商场运营 / 门店营运 / 现场营运 / 营运专员 / 营运主管 / 营运经理 / 督导 / 巡检 / 店务 / 卖场 / 现场管理 / 楼层管理，共 13 词，代码内清单以此为准），命中降 REVIEW 并标「零售/门店现场执行」 |
+| 低薪岗白读 JD（P2） | 7-10K、7-11K、8-11K 这类上限只越过 10K 门槛不足 2K 的岗位，读 JD 后基本否掉 | 新增 `薪资勉强达标`：上限越线 < 2K 判 REJECT；越线 ≥ 2K 仍走 `薪资可谈`。★26.12.08-e 起该 2K 余量改为画像字段 `salary_headroom_k`（默认 0 = 不启用），不再对所有买家生效 |
+
+SKILL.md「决策方式」同步补了 APPROVE 的 3 条硬线（级别不越级、不做零售现场执行、乙方 N ≥ 5 年全案要求拒绝）。
+
+验证：同一批 30 张真实卡片，规则层判定由「PASS 6 / REVIEW 18 / REJECT 6」变为「PASS 6 / REVIEW 15 / REJECT 9」，
+多出的 3 条 REJECT 全部是上限勉强过线的低薪岗；全量测试 `678 passed`（新增 16 条本版回归用例，用例文件 `tests/test_261208c_level_field_salary.py`）。
+
+### 城市字段解析修复（26.12.08-b）
+
+12.08 复盘发现候选卡片的 `city` 全空，规则层 60 条里 45 条只能判「地点未取证」，城市判定形同失效。根因在解析层，不在页面：
+
+| 问题 | 现象 | 修正 |
+|---|---|---|
+| 卡片去重方向写反（P0） | `_CARD_DEDUP_JS` 判 `el.contains(_o)`，把带 Vue 数据的外层 `.job-card-wrap` 剔除、只留内层 `li.job-card-box`；内层无 `__vue__`，全部掉到 DOM 兜底 | 改判 `_o.contains(el)`，保留最外层卡片 |
+| DOM 兜底选择器过时（P0） | 兜底用 `.job-area` / `.company-name`，当前页面结构是 `.company-location` / `.boss-info` / `.job-salary`，取不到即空串 | 兜底选择器补 `.company-location`、`.boss-info`、`.job-salary` |
+| Vue 数据只在卡片根上找 | 结构变化时 `card.__vue__` 取不到就整卡降级 | 新增 `vueData()`，在卡片自身与子卡片节点中依次查找 `__vue__.$props.data` |
+
+验证：实盘推荐页 15/15 卡 `source=vue`，`city` / `company` / `industry` 全部有值（杭州 + 区级 + 公司名 + 行业），规则层第 502 行按 `job.city` 判城市恢复生效。
+
+### 三轮健壮性修复（26.12.08）
+
+12.08 真投 7 份后做了一轮健壮性核查，核查出的问题本轮逐项修完：
+
+| 问题 | 现象 | 修正 |
+|---|---|---|
+| 多余标签页关不掉（P0） | 清理时传字符串 tabId，daemon 要求 1..2147483647 的整数，报 `tabId must be an integer`；接管来的副页被无条件跳过，双页并存后连续 `no_link_match` | 新增 `_coerce_tab_id_int` / `_normalize_tab_args`，所有下发前统一转 int；borrowed 副页在目标页已被本 session 的非 borrowed 页证实时一并关闭，`allow_close_borrowed=False` 可整体关掉；victims 去重，页数没减少即停止重试 |
+| 台账缺公司/薪资/行业 | 串行记录只带 jobId/title，company 靠 surface 兜底，surface 没命中就为空 | `result_entry` 初始化即写入 company/salary/industry，surface 只做兜底且不反向覆盖 |
+| 截图反查不到（P1） | 截图确实落在 `_work` 下的 screenshot 目录，但统一台账没有截图路径/等级/时间字段 | 截图改走 `WebBridge().screenshot` 落盘，文件名带 jobId（非法字符过滤、截 24 位）；新增截图时间字段；`stats_core` 增加截图字段白名单透传 |
+| 截图异常拖垮投递 | 截图抛异常会中断本轮投递 | 截图整体包在 try 里，失败只记"待补截图"标记，不影响投递结果 |
+| 核验后停错页 | `step verify-chat` 结束后可能停在聊天/详情页，下一轮 read 落点错位 | 新增 `_restore_target_page(attempts=3)`，`finally` 里无条件复归目标列表页 |
+| 会话佐证上限不健壮 | 画像里 `chat_verify.limit` 填 0 或负数会被夹成 1，等于把「不限」变成只核 1 条；填非数字直接抛异常 | 改为 try 解析：正数取 min(60, n)，0/负数/非数字一律按「不限」处理 |
+
+验证：源码树全量 `661 passed`；运行副本 `30 passed`；口径一致性 `13 PASS / 0 FAIL / 0 SKIP`（金标准样本 128 条已纳管）。该数另见交付快照 `_bak/deploy_run_20261208_1236/SKILL.md`、`_bak/pre_sync_20261208_1926/SKILL.md` 同文记录。
 
 ### 二轮真投修复（26.12.05）
 
@@ -102,7 +186,7 @@ python scripts/serial_loop.py --step reset-failed  # 清掉可重试失败，让
 |---|---|---|
 | 误投「系统策划」 | 规则层把「策划」当通用方向，游戏/数值/建筑/室内策划被放行 | 新增策划行业反约束：命中游戏/系统/数值/关卡/建筑/室内/UI 等词直接 REJECT；含住宿文旅信号时降 REVIEW 交语义层，避免误杀文旅策划 |
 | 关键词产出比低 | 一页 15 条里多为销售/招商/兼职，投几轮才发现词不值钱 | `build-queue` 后立即算「可投 X/总数」并落 `page_state.keyword_yield`；零可投直接提示换词，`evolve` 选词时跳过零产出词并按历史产出比排序 |
-| `next-batch` 与 `evolve` 互锁 | 页面已挖尽但未报穷尽，两命令来回提示空转 | 连续 2 批滚动无新增即记 `no_new_streak.json`，`evolve` 门禁放行；换关键词时计数归零 |
+| `next-batch` 与 `evolve` 互锁 | 页面已挖尽但未报穷尽，两命令来回提示空转 | 连续 2 批滚动无新增即记 `no_new_streak.json`；但单项仍受 450 池容量门禁约束，池满才放行 `evolve` |
 | `read` 逐条覆盖 | 只写单个 `current_jd.json`，下一条覆盖上一条，调用次数翻倍 | `--indices 1,3,5` 批量读，逐条落 `current_jd_<N>.json`；投递前核对时优先认该文件，不会错配 |
 | 汇总页反复重写 | 每投一份都重写 `投递汇总.html` | 自动重建加 600 秒节流，最终版由 `--step finish` 出；`BOSS_FORCE_SUMMARY=1` 可强制刷新 |
 
@@ -126,14 +210,27 @@ BOSS 搜索结果页实测为**单页固定 15 条、无分页器、滚动到底
 - 判穷尽前先探测分页器（`.options-pages` / `pagination` / 文本「下一页」）：有下一页则自动翻页继续抓，`page_num` 递增、`page_base` 记录页内偏移，`page_order` 跨页连续不回绕；
 - 无分页器时打印**覆盖诊断**：本页无分页器、已提取 N 条、已滚动 M 次，要扩大覆盖请换/加关键词，而不是重复 `next-batch`。
 
-### 推荐页穷尽铁律（26.12.02）
+### 推荐页穷尽铁律（26.12.02 起，池容量指标 26.12.08 修订）
 
-推荐页的岗位池是**向下滚动逐批长出来的**，没滑到底就换关键词，等于把后面几十个岗位直接丢掉。因此：
+推荐页的岗位池是**向下滚动逐批长出来的**，没滑到底就换关键词，等于把后面几十个岗位直接丢掉。实测推荐页全量池 = **450 个岗位**（30 页 × 15 条；服务端 page 31 起返回 0 且 `hasMore=false`）。因此：
 
-- `--step evolve` 会先读分批状态里的 `exhausted`：**未穷尽直接拒绝换词**，只打印当前滚动进度（已滑 X/80 次、还可滑 Y 次）并提示继续 `--step next-batch`；
-- 穷尽条件只有三种：检测到页面底部标记、连续 4 次滚动无新增、累计滚动达到 80 次上限；
-- 每次 `next-batch` 都会打印「已滑 X/80 次（还可滑 Y 次）」和「未穷尽：处理完本批必须继续 next-batch」；
-- 确实需要强行跳词（调试用）才加 `--force`：`--step evolve --force`，正常流程不要用。
+- **穷尽指标只有一个：页面卡片数 ≥ 450**（`RECOMMEND_POOL_TARGET`，状态里的 `pool_target`）。达到 450 才算本关键词挖到底；
+- **未达 450 一律不判穷尽、不许 `--step evolve`**：连续无新增只是"可能卡住"的信号，不是穷尽依据。`scroll_next_batch` 会在连续 `STABLE_THRESHOLD`(4) 次无新增且不足 450 时执行**强化加载**（抖动回滚 + 长等待，最多 8 轮）；仍不增长则返回 `error=pool_incomplete: X/450`，此时禁止换词，需人工确认登录态/风控/页面是否卡住；
+- `--step evolve` 门禁双重校验：`is_exhausted()` **且** `total_cards ≥ pool_target` 才放行；`no_new_streak` 连续 2 批无新增也不再能单独放行；
+- 旧状态兼容：若历史 `batch_state.json` 里 `exhausted=true` 但 `total_cards < 450`，加载时自动撤销穷尽标记并继续加载；
+- 滚动预算 `MAX_TOTAL_SCROLLS` 由 80 提到 200（450 张约需 30 次有效滚动，留足强化加载余量）；预算用尽但池未满时返回 `error=scroll_budget_exhausted`，同样不判穷尽；
+- 每次 `next-batch` 打印「池容量 X/450」与滚动进度；确实需要强行跳词（调试用）才加 `--force`。
+
+**门禁适用范围（口径必须记准，26.12.08-d 修订）**：
+
+- 450 管的是**「进入关键词搜索」这一步**，不是「开投」。正确表述：**每次搜关键词之前，必须先把推荐页滚满 450（=推荐页看完），才允许去关键词搜索**；推荐页没看完就去搜词，等于把后面几十个岗位丢掉。
+- 门禁落在**两个入口**上，二者等价、都要过：
+  - `--step evolve`（评估并给出下一个关键词）：`is_exhausted()` 且 `total_cards ≥ pool_target` 才放行；
+  - `--step navigate-search --keyword X`（真正跳转到搜索结果页）：新增同样校验，池未满直接 `return False` 拒绝导航；`keyword_evolver.py --action navigate` 同步加同一门禁。
+  - 只拦 `evolve` 不拦 `navigate-search` 是旧实现漏洞（可绕过 `evolve` 直接跳词），26.12.08-d 已补。
+- **投递环节不受此门禁约束**：`init` / `next-batch` / `read` / `decide` / `write-decision` 全程不看 450，池子只有 60 张也照常读、照常投，不需要"开投前先滚满"。
+- 已在关键词搜索模式（`page_state.page_type == "search"`）时换词不再拦：推荐页在此之前已过门禁。
+- 调试才用 `--force` 跳过，正常流程禁止。
 
 ### 工作目录（26.12.02）
 
@@ -162,6 +259,21 @@ python scripts/serial_loop.py --step write-decision --decision APPROVE --reason 
 
 判断依据写进 `reason` 就够：**不摘 JD 原句、不逐项举证、不留待查材料**，写完立刻进入下一条 `read`。
 台账与汇总页只用于统计投递结果，不用于事后回溯某条决策怎么来的。
+
+**APPROVE 的 3 条硬线（26.12.08-c，真投 20 份里 3 份偏松后定的）**：
+
+1. **级别不越级**：标题或 JD 为总监 / 副总监 / 副总 / 总经理 / 合伙人 / 首席级，一律 REJECT。
+   画像只覆盖经理及以下执行层，越级投出去对方不会回音（真投踩过「品牌副总监」「品牌总监」）。
+   规则层这类命中 `级别现场岗` 会降 REVIEW 并写明「级别偏高」，语义层不得因带「品牌/运营」字样放行。
+2. **不做零售 / 门店现场执行**：商场营运、门店营运、巡场督导、店务、卖场现场管理、楼层管理这类
+   现场营运岗 REJECT——是卖场执行岗，不是业务运营 / 策划（真投踩过「商场营运专员」）。
+   规则层同样标 `级别现场岗` 的「零售/门店现场执行」。
+3. **乙方资历门槛要读懂**：JD 要求「乙方 / 4A / 广告公司 N 年全案经验」且 N ≥ 5 年、
+   或要求独立带团队提案资历的，REJECT（真投踩过要 8 年乙方全案的「资深品牌全案策划」）。
+   此类标题通常带「资深 / 全案 / ACD」，看到就回读经验年限，不要只看方向词。
+
+规则层 `薪资勉强达标`（仅当画像配了 `salary_headroom_k`）才把「上限仅越过门槛不足 N K」的岗位直接拒（如 7-10K / 7-11K 对 10K 门槛、余量配 2K），
+这类不再进语义层，不用手判。
 
 JD 信息确实不足以判断的岗位，`reason` 写明缺什么即可，不需要另行标注。
 

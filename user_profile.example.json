@@ -7,6 +7,9 @@
   "target_city": "北京",
   "city_code": "101010100",
   "min_salary_k": 0,
+  "_min_salary_k_说明": "薪资门槛（K）。0 = 不限薪资，也是本模板默认值：26.12.08-e 起，画像不填门槛就是真的不限，代码里不再有任何隐含底线（旧版曾有 6K 结构底线，已删除）。",
+  "salary_headroom_k": 0,
+  "_salary_headroom_k_说明": "（选填）薪资谈判余量（K），默认 0 = 不启用。填 N 且 min_salary_k>0 时，岗位薪资区间上限仅比门槛高出不到 N K 的，判 REJECT（口径：这种区间实盘谈不到门槛）。例：门槛 10、余量 2，则「9-11K」直接拒。不填不影响运行。",
   "daily_target": 100,
   "session_name": "boss-main",
   "prefer": [
@@ -33,6 +36,7 @@
     "日结结算"
   ],
   "prefer_no_big_company": false,
+  "_说明_prefer_no_headhunter": "个人口味开关，按需改。true=公司名带猎头/猎聘/人才服务/人才中介/RPO/招聘服务即排除；false=不按公司名排除，交语义层按 JD 原文判断是否投。",
   "prefer_no_headhunter": true,
   "search_keywords": [
     "运营",
@@ -94,6 +98,29 @@
     "理财",
     "催收"
   ],
+  "off_direction_words": [
+    "宠物",
+    "养殖",
+    "兽医",
+    "医美",
+    "整形",
+    "保险",
+    "贷款",
+    "催收",
+    "信贷",
+    "理财",
+    "助贷",
+    "棋牌",
+    "博彩",
+    "刷单",
+    "招商加盟",
+    "微商",
+    "直销",
+    "成人用品",
+    "殡葬",
+    "劳务派遣"
+  ],
+  "_off_direction_words_说明": "（选填，26.12.08-e 新增）非目标行业清单：岗位标题 / 公司名 / 行业字段任一命中即 REJECT。代码里该清单默认是空数组（= 完全不按行业硬排），上面这份只是示例，请按自己的标准改，不想用就填 []。与 black_industry 的区别：black_industry 优先只看「行业」字段（字段缺失时才用公司名/标题兜底），本字段三个字段一起查、取证更宽。",
   "pacing": {
     "_说明": "投递节奏（26.12.02-b 新增，选填）。enabled=true 时每次投递前保证距上次投递 min_gap~max_gap 秒的随机间隔，每连投 burst 份插入一次 burst_rest_min~burst_rest_max 秒长休。目的：把机器节奏压成人节奏，降低平台被动风控导致的「点了没回执」。全部填 0 等于关闭。",
     "enabled": true,

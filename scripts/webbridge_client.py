@@ -140,6 +140,42 @@ def _is_port_in_use_error(exc):
         return False
 
 
+TAB_ID_MIN = 1
+TAB_ID_MAX = 2147483647
+
+
+def _coerce_tab_id_int(tab_id):
+
+
+
+
+
+
+
+
+    if tab_id is None or isinstance(tab_id, bool):
+        return None
+    if isinstance(tab_id, int):
+        return tab_id if TAB_ID_MIN <= tab_id <= TAB_ID_MAX else None
+    try:
+        value = int(str(tab_id).strip())
+    except Exception:
+        return None
+    return value if TAB_ID_MIN <= value <= TAB_ID_MAX else None
+
+
+def _normalize_tab_args(args):
+
+    if not isinstance(args, dict):
+        return args
+    for key in ("tabId", "tab_id"):
+        if key in args:
+            coerced = _coerce_tab_id_int(args[key])
+            if coerced is not None:
+                args[key] = coerced
+    return args
+
+
 def api(action, args=None, session=SESSION, host=DEFAULT_HOST, port=DEFAULT_PORT, timeout=DEFAULT_TIMEOUT):
 
 
@@ -149,6 +185,7 @@ def api(action, args=None, session=SESSION, host=DEFAULT_HOST, port=DEFAULT_PORT
 
     if args is None:
         args = {}
+    args = _normalize_tab_args(args)
     last_error = None
     for attempt in range(MAX_RETRIES):
         conn = None
@@ -185,20 +222,47 @@ def evaluate(code, session=SESSION):
     return r.get("data", {}).get("value", "")
 
 
-def navigate(url, wait_range=(4, 6), session=SESSION, new_tab=False, group_title=None):
+def navigate(url, wait_range=(4, 6), session=SESSION, new_tab=False, group_title=None,
+             tab_id=None):
+
+
+
+
+
 
 
 
 
 
     args = {"url": url}
-    if new_tab:
+    if tab_id not in (None, ""):
+        try:
+            args["tabId"] = int(tab_id)
+        except (TypeError, ValueError):
+            pass
+    if new_tab and "tabId" not in args:
         args["newTab"] = True
     if group_title:
         args["group_title"] = group_title
     r = api("navigate", args, session=session)
     time.sleep(random.uniform(*wait_range))
     return r
+
+
+def navigate_tab(url, tab_id=None, wait_range=(4, 6), session=SESSION,
+                 new_tab=False, group_title=None):
+
+
+
+
+
+    r = navigate(url, wait_range=wait_range, session=session, new_tab=new_tab,
+                 group_title=group_title, tab_id=tab_id)
+    ok = isinstance(r, dict) and bool(r.get("ok"))
+    data = (r.get("data") if isinstance(r, dict) else None) or {}
+    tid = str(data.get("tabId") or "") if isinstance(data, dict) else ""
+    land = str(data.get("url") or "") if isinstance(data, dict) else ""
+    return ok, tid, land or url
 
 
 def click(selector, session=SESSION):
@@ -208,57 +272,197 @@ def click(selector, session=SESSION):
 
 def scroll_page(session=SESSION):
 
-    evaluate("(function(){window.scrollTo(0, document.body.scrollHeight);return document.body.scrollHeight;})()", session=session)
 
 
 
 
 
+    evaluate(
+        "(function(){"
+        "var se=document.scrollingElement||document.documentElement;"
+        "var max=Math.max(0,(se.scrollHeight||0)-window.innerHeight);"
+        "window.scrollTo(0, Math.max(0, max-800));"
+        "window.dispatchEvent(new Event('scroll'));"
+        "return window.scrollY;"
+        "})()",
+        session=session,
+    )
+    time.sleep(0.45)
+    return evaluate(
+        "(function(){"
+        "var se=document.scrollingElement||document.documentElement;"
+        "window.scrollTo(0, se.scrollHeight);"
+        "window.dispatchEvent(new Event('scroll'));"
+        "return window.scrollY;"
+        "})()",
+        session=session,
+    )
+
+
+
+
+
+
+
+
+
+
+JOB_CARD_SELECTOR = ".job-card-wrap, .job-card-box, .job-card-wrapper"
+_JOB_CARD_CANDIDATES = [s.strip() for s in JOB_CARD_SELECTOR.split(",") if s.strip()]
+
+
+
+
+_CARD_DEDUP_JS = r"""
+    var _raw = Array.prototype.slice.call(document.querySelectorAll(sel));
+    var cards = _raw.filter(function(el){
+        for (var _k = 0; _k < _raw.length; _k++) {
+            var _o = _raw[_k];
+            if (_o !== el && _o.contains(el)) return false;
+        }
+        return true;
+    });
+"""
 
 _EXTRACT_JOBS_JS = r"""
 (function(){
-    var cards = document.querySelectorAll('.job-card-wrap');
-    var jobs = [];
-    var seen = new Set();
-    for (var i = 0; i < cards.length; i++) {
-        try {
-            var d = cards[i].__vue__.$props.data;
-            if (!d || !d.encryptJobId) continue;
-            var jid = d.encryptJobId;
-            if (seen.has(jid)) continue;
-            seen.add(jid);
-            jobs.push({
-                title: d.jobName || "",
-                salary: d.salaryDesc || "",
-                city: d.cityName || "",
-                company: d.brandName || "",
-                industry: d.brandIndustry || "",
-                scale: d.brandScaleName || "",
-                stage: d.brandStageName || "",
-                online: !!d.bossOnline,
-                welfare: (d.welfareList || []).join("|"),
-                degree: d.jobDegree || "",
-                experience: d.jobExperience || "",
-                jobId: jid,
-            });
-        } catch(e) {}
+    var sels = __SELS__;
+    var sel = sels.join(',');
+__DEDUP__
+    var jobs = [], seen = new Set(), failed = 0, total = cards.length;
+
+    function txt(node, cs){
+        for (var k = 0; k < cs.length; k++){
+            var n = node.querySelector(cs[k]);
+            if (n && n.textContent) {
+                var s = n.textContent.replace(/\s+/g, ' ').trim();
+                if (s) return s;
+            }
+        }
+        return '';
     }
-    return JSON.stringify({total: jobs.length, list: jobs});
+    function vueData(el){
+        var cands = [el];
+        var inner = el.querySelectorAll('.job-card-box, .job-card-wrap, .job-card-wrapper');
+        for (var _i = 0; _i < inner.length; _i++) cands.push(inner[_i]);
+        for (var _j = 0; _j < cands.length; _j++){
+            try {
+                var v = cands[_j].__vue__;
+                if (v && v.$props && v.$props.data) return v.$props.data;
+            } catch(e) {}
+        }
+        return null;
+    }
+    function attr(node, names){
+        for (var k = 0; k < names.length; k++){
+            var v = node.getAttribute(names[k]);
+            if (v) return String(v);
+        }
+        return '';
+    }
+    function jidFromHref(node){
+        var a = node.querySelector('a[href*="/job_detail/"]') || node.querySelector('a[href]');
+        if (!a) return '';
+        var m = String(a.getAttribute('href') || '').match(/job_detail\/([^\/?#]+?)(?:\.html)?(?:[?#]|$)/);
+        return m ? m[1] : '';
+    }
+
+    for (var i = 0; i < total; i++) {
+        var card = cards[i], d = null, jid = '', out = null;
+        // 路径1: Vue 实例数据（最完整）
+        try { d = vueData(card); } catch(e) { d = null; }
+        if (d) {
+            jid = d.encryptJobId || d.jobId || '';
+            if (jid) {
+                out = {
+                    title: d.jobName || '',
+                    salary: d.salaryDesc || '',
+                    city: d.cityName || '',
+                    company: d.brandName || '',
+                    industry: d.brandIndustry || '',
+                    scale: d.brandScaleName || '',
+                    stage: d.brandStageName || '',
+                    online: !!d.bossOnline,
+                    welfare: (d.welfareList || []).join('|'),
+                    degree: d.jobDegree || '',
+                    experience: d.jobExperience || '',
+                    jobId: jid,
+                    source: 'vue'
+                };
+            }
+        }
+        // 路径2: DOM 属性 / 链接 + 文本兜底（无 __vue__ 或字段改名时不至于整卡丢失）
+        if (!out) {
+            jid = attr(card, ['data-jobid','data-job-id','data-encrypt-job-id','data-encryptjobid','data-lid']) || jidFromHref(card);
+            var title = txt(card, ['.job-name','.job-title','.job-card-left .job-title','.job-primary .name']);
+            if (jid || title) {
+                out = {
+                    title: title,
+                    salary: txt(card, ['.job-salary','.salary','.job-card-left .salary']),
+                    city: txt(card, ['.company-location','.job-area','.job-city','.job-card-footer .company-location','.city']),
+                    company: txt(card, ['.boss-info','.company-name','.brand-name','.company-info .name']),
+                    industry: txt(card, ['.company-tag-list','.industry','.brand-industry']),
+                    scale: txt(card, ['.company-scale','.scale']),
+                    stage: '',
+                    online: false,
+                    welfare: txt(card, ['.job-card-footer .tag-list','.welfare']),
+                    degree: txt(card, ['.job-degree','.degree']),
+                    experience: txt(card, ['.job-experience','.experience']),
+                    jobId: jid,
+                    source: 'dom'
+                };
+            }
+        }
+        if (!out) { failed++; continue; }
+        if (out.jobId) {
+            if (seen.has(out.jobId)) continue;
+            seen.add(out.jobId);
+        }
+        jobs.push(out);
+    }
+    return JSON.stringify({total: total, parsed: jobs.length, failed: failed, list: jobs});
 })()
 """
 
 
-def extract_jobs(session=SESSION):
+def _jobs_js():
 
-    raw = evaluate(_EXTRACT_JOBS_JS, session=session)
+    return (_EXTRACT_JOBS_JS
+            .replace("__SELS__", json.dumps(_JOB_CARD_CANDIDATES))
+            .replace("__DEDUP__", _CARD_DEDUP_JS))
+
+
+def extract_jobs_detail(session=SESSION):
+
+
+
+
+
+
+    raw = evaluate(_jobs_js(), session=session)
     try:
         data = json.loads(raw) if raw else {}
-        jobs = data.get("list", [])
-        for j in jobs:
-            j['salary'] = decrypt_salary(j.get('salary', ''))
-        return jobs
     except (json.JSONDecodeError, TypeError):
-        return []
+        return {"total": 0, "parsed": 0, "failed": 0, "list": [], "error": "json_decode"}
+    if not isinstance(data, dict):
+        return {"total": 0, "parsed": 0, "failed": 0, "list": [], "error": "bad_payload"}
+    jobs = data.get("list") or []
+    for j in jobs:
+        try:
+            j['salary'] = decrypt_salary(j.get('salary', ''))
+        except Exception:
+            pass
+    return {
+        "total": int(data.get("total") or 0),
+        "parsed": int(data.get("parsed") or len(jobs)),
+        "failed": int(data.get("failed") or 0),
+        "list": jobs,
+    }
+
+
+def extract_jobs(session=SESSION):
+
+    return extract_jobs_detail(session=session).get("list", [])
 
 
 _POPUP_SELECTORS = [
@@ -812,9 +1016,13 @@ def health_check(host=DEFAULT_HOST, port=DEFAULT_PORT):
 
 _TAB_STATE_DIR = os.path.join(os.path.expanduser("~"), ".boss_zhipin_deliver")
 _TAB_STATE_FILE = os.path.join(_TAB_STATE_DIR, "tab_target.json")
-_JOB_CARD_SELECTOR = ".job-card-wrap, .job-card-box, .job-card-wrapper"
+_JOB_CARD_SELECTOR = JOB_CARD_SELECTOR
 
-_IGNORED_QUERY_KEYS = {"_security_check", "seoRefer", "ka", "src", "from", "lid",
+
+
+
+
+_IGNORED_QUERY_KEYS = {"_security_check", "seoRefer", "src", "from", "lid",
                        "sessionid", "securityId", "randomKey"}
 
 
@@ -886,16 +1094,49 @@ def current_url(session=SESSION):
 def job_card_count(session=SESSION):
 
     try:
-        js = ('(function(){try{return document.querySelectorAll(%s).length}'
-              'catch(e){return 0}})()') % json.dumps(_JOB_CARD_SELECTOR)
+        js = ('(function(){try{var sel=%s;%s;return cards.length}'
+              'catch(e){return 0}})()') % (json.dumps(_JOB_CARD_SELECTOR), _CARD_DEDUP_JS)
         return int(str(evaluate(js, session=session)).strip() or 0)
     except Exception:
         return 0
 
 
+def _borrowed_zhipin_tab(session=SESSION):
+
+
+
+
+
+
+
+
+
+
+    try:
+        rec = _load_tab_state()
+        if not rec:
+            return None
+        rec_session = str(rec.get("session") or "")
+        if session and rec_session and rec_session != str(session):
+            return None
+        tid = str(rec.get("tab_id") or "")
+        if not tid:
+            return None
+        url = current_url(session)
+        if "zhipin.com" not in url:
+            return None
+        return {"tabId": tid, "url": url, "_borrowed": True}
+    except Exception:
+        return None
+
+
 def list_zhipin_tabs(session=SESSION):
 
-    return [t for t in _tabs_raw(session) if "zhipin.com" in _tab_url(t)]
+    tabs = [t for t in _tabs_raw(session) if "zhipin.com" in _tab_url(t)]
+    if tabs:
+        return tabs
+    borrowed = _borrowed_zhipin_tab(session)
+    return [borrowed] if borrowed else []
 
 
 def _tab_state_run_id():
@@ -927,7 +1168,21 @@ def _target_tab_expired(rec):
         return True
 
 
-def set_target_tab(url, session=None, record_target=True):
+def _load_tab_state():
+
+    try:
+        with open(_TAB_STATE_FILE, "r", encoding="utf-8-sig") as f:
+            rec = json.load(f) or {}
+        return rec if isinstance(rec, dict) else {}
+    except Exception:
+        return {}
+
+
+def set_target_tab(url, session=None, record_target=True, tab_id=None):
+
+
+
+
 
 
 
@@ -939,8 +1194,14 @@ def set_target_tab(url, session=None, record_target=True):
         return True
     try:
         os.makedirs(_TAB_STATE_DIR, exist_ok=True)
+        old = _load_tab_state()
+        if tab_id is None:
+            keep_tid = str(old.get("tab_id") or "")
+        else:
+            keep_tid = str(tab_id or "")
         atomic_dump_json(_TAB_STATE_FILE, {
             "url": str(url or ""),
+            "tab_id": keep_tid,
             "session": session or SESSION,
             "updated": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "run_id": _tab_state_run_id(),
@@ -962,11 +1223,7 @@ def get_target_tab(session=None):
 
 
 
-    try:
-        with open(_TAB_STATE_FILE, "r", encoding="utf-8-sig") as f:
-            rec = json.load(f) or {}
-    except Exception:
-        return ""
+    rec = _load_tab_state()
     rec_session = rec.get("session")
     if session and rec_session and str(rec_session) != str(session):
         return ""
@@ -977,11 +1234,66 @@ def get_target_tab(session=None):
     return str(rec.get("url") or "")
 
 
+def get_target_tab_id(session=SESSION, verify=True):
+
+
+
+
+
+    rec = _load_tab_state()
+    rec_session = rec.get("session")
+    if session and rec_session and str(rec_session) != str(session):
+        return ""
+    tid = str(rec.get("tab_id") or "")
+    if not tid:
+        return ""
+    if not verify:
+        return tid
+    for t in _tabs_raw(session):
+        if _tab_id(t) == tid:
+            return tid
+
+    if _borrowed_zhipin_tab(session):
+        return tid
+    return ""
+
+
+def tab_url_by_id(tab_id, session=SESSION):
+
+
+
+
+
+
+    if not tab_id:
+        return ""
+    for t in _tabs_raw(session):
+        if _tab_id(t) == str(tab_id):
+            return _tab_url(t)
+
+    borrowed = _borrowed_zhipin_tab(session)
+    if borrowed and _tab_id(borrowed) == str(tab_id):
+        return _tab_url(borrowed)
+    return ""
+
+
 def clear_target_tab(session=None):
+
     set_target_tab("", session=session, record_target=True)
 
 
-def close_extra_zhipin_tabs(keep_tab_id="", session=SESSION, keep_url=""):
+def close_extra_zhipin_tabs(keep_tab_id="", session=SESSION, keep_url="",
+                           allow_close_borrowed=True):
+
+
+
+
+
+
+
+
+
+
 
 
 
@@ -991,33 +1303,79 @@ def close_extra_zhipin_tabs(keep_tab_id="", session=SESSION, keep_url=""):
     closed, failed = [], []
     if not keep_tab_id and not keep_url:
         return closed, failed, len(list_zhipin_tabs(session))
+    keep_id = str(keep_tab_id or "")
+
+    def _record(bucket, tid):
+
+
+        if tid not in bucket:
+            bucket.append(tid)
+
     for attempt in range(3):
         tabs = list_zhipin_tabs(session)
-        victims = []
+        tabs_before = len(tabs)
+        keep_present = bool(keep_id) and any(
+            (not t.get("_borrowed")) and _tab_id(t) == keep_id for t in tabs)
+        victims, seen = [], set()
         for t in tabs:
             tid, url = _tab_id(t), _tab_url(t)
-            if keep_tab_id and tid == keep_tab_id:
+            if keep_id and tid == keep_id:
                 continue
-            if keep_url and same_page(url, keep_url):
-                continue
-            if tid:
+            if t.get("_borrowed"):
+                if not allow_close_borrowed:
+                    continue
+                if keep_id and keep_present:
+                    pass
+                elif keep_id:
+                    continue
+                elif keep_url and same_page(url, keep_url):
+                    continue
+                elif keep_url:
+                    pass
+                else:
+                    continue
+                if not tid or tid in seen or _coerce_tab_id_int(tid) is None:
+                    continue
+                seen.add(tid)
                 victims.append(tid)
+                continue
+
+            if keep_id:
+                if not tid and keep_url and same_page(url, keep_url):
+                    continue
+            else:
+                if keep_url and same_page(url, keep_url):
+                    continue
+            if not tid or tid in seen:
+                continue
+            seen.add(tid)
+            victims.append(tid)
         if not victims:
             return closed, failed, len(tabs)
         for tid in victims:
-            r = api("close_tab", {"tabId": tid}, session=session, timeout=5)
+            r = api("close_tab", {"tabId": _coerce_tab_id_int(tid)},
+                    session=session, timeout=5)
             if isinstance(r, dict) and r.get("ok"):
-                closed.append(tid)
+                _record(closed, tid)
             else:
-                failed.append(tid)
+                _record(failed, tid)
             time.sleep(0.3)
         if attempt < 2:
             time.sleep(0.5)
+
+            if len(list_zhipin_tabs(session)) >= tabs_before:
+                break
     return closed, failed, len(list_zhipin_tabs(session))
 
 
 def ensure_active_tab_ex(session=SESSION, timeout_wait=10, expect_url=None,
-                         require_cards=False, cleanup=True, min_cards=1, record_target=True):
+                         require_cards=False, cleanup=True, min_cards=1, record_target=True,
+                         target_tab_id=None, ready_timeout=30.0, expect_query=False):
+
+
+
+
+
 
 
 
@@ -1036,15 +1394,19 @@ def ensure_active_tab_ex(session=SESSION, timeout_wait=10, expect_url=None,
 
     try:
         expect = expect_url if expect_url is not None else get_target_tab(session)
+
+        want_tid = str(target_tab_id or "") or get_target_tab_id(session)
         tabs = list_zhipin_tabs(session)
 
 
         if not tabs:
             nav_url = expect or "https://www.zhipin.com/web/geek/job"
-            nav_r = navigate(nav_url, wait_range=(timeout_wait, timeout_wait + 2),
-                             session=session, new_tab=True, group_title="BOSS直聘投递")
-            if not isinstance(nav_r, dict) or not nav_r.get("ok"):
+            ok_nav, new_tid, _land = navigate_tab(
+                nav_url, wait_range=(timeout_wait, timeout_wait + 2), session=session,
+                new_tab=True, group_title="BOSS直聘投递")
+            if not ok_nav:
                 return False, "", "", "navigate_failed: 新建标签页失败"
+            want_tid = new_tid or want_tid
             time.sleep(1.0)
             tabs = list_zhipin_tabs(session)
             if not tabs:
@@ -1053,7 +1415,12 @@ def ensure_active_tab_ex(session=SESSION, timeout_wait=10, expect_url=None,
 
         expect_found = False
         target = None
-        if expect:
+        if want_tid:
+            for t in tabs:
+                if _tab_id(t) == want_tid:
+                    target = t
+                    break
+        if target is None and expect:
             for t in tabs:
                 if same_page(_tab_url(t), expect):
                     target = t
@@ -1087,44 +1454,106 @@ def ensure_active_tab_ex(session=SESSION, timeout_wait=10, expect_url=None,
             return False, target_id, loc, "wrong_landing: 活动页不是 BOSS 页面({0})".format(loc or "unknown")
 
 
-        if expect and not same_page(loc, expect):
+
+
+
+        tid_url = tab_url_by_id(target_id, session) if target_id else ""
+        if tid_url and same_page(loc, tid_url) is False and "zhipin.com" in tid_url:
+
             try:
-                api("find_tab", {"url": expect}, session=session, timeout=5)
+                api("find_tab", {"url": tid_url}, session=session, timeout=5)
             except Exception:
                 pass
             time.sleep(1.0)
             loc2 = current_url(session)
-            if same_page(loc2, expect):
+            if "zhipin.com" in loc2 and same_page(loc2, tid_url):
                 loc = loc2
-            elif expect_found:
-
-                return (False, target_id, loc,
-                        "wrong_landing: 期望 {0} 实际 {1}".format(expect, loc))
             else:
+                print("[tab] ⚠ 活动页({0}) 与目标标签页({1}) 不同源，落点以目标页为准".format(
+                    (loc or "")[:80], (tid_url or "")[:80]))
+                loc = tid_url
+        if expect and not same_page(loc, expect):
+            if tid_url and same_page(tid_url, expect):
+                loc = tid_url
+            else:
+                try:
+                    api("find_tab", {"url": expect}, session=session, timeout=5)
+                except Exception:
+                    pass
+                time.sleep(1.0)
+                loc2 = current_url(session)
+                if same_page(loc2, expect):
+                    loc = loc2
+                elif expect_found:
+
+                    return (False, target_id, loc,
+                            "wrong_landing: 期望 {0} 实际 {1}".format(expect, loc))
+                else:
 
 
-                print("[tab] 目标页已失效，重绑当前页: {0}".format(loc))
-                set_target_tab(loc, session=session, record_target=record_target)
+                    print("[tab] 目标页已失效，重绑当前页: {0}".format(loc))
 
 
         if require_cards:
+            deadline = time.time() + max(5.0, float(ready_timeout or 30.0))
             n = 0
-            for _ in range(3):
+            while True:
                 n = job_card_count(session)
-                if n >= min_cards:
+                url_now = current_url(session) or loc
+                url_ok = (not expect_query) or ("?" in url_now and "=" in url_now)
+                if n >= min_cards and url_ok:
                     break
-                time.sleep(2.0)
-            if n < min_cards:
-                return False, target_id, loc, "empty_list: 未渲染岗位卡片(卡片数={0})".format(n)
+                if time.time() >= deadline:
+                    if n < min_cards:
+                        return False, target_id, loc, "empty_list: 未渲染岗位卡片(卡片数={0})".format(n)
+                    return False, target_id, loc, "url_not_ready: 目标页 URL 缺少查询参数({0})".format(url_now[:90])
+                time.sleep(1.5)
 
 
-        if not expect and record_target:
-            set_target_tab(loc, session=session, record_target=True)
-        elif not expect:
-            print("[tab] 无预期页且 record_target=False，跳过反写台账")
+
+
+
+        if record_target:
+            set_target_tab(loc, session=session, record_target=True, tab_id=target_id)
+        else:
+            print("[tab] record_target=False，仅预检不登记")
         return True, target_id, loc, ""
     except Exception as e:
         return False, "", "", "ensure_error: {0}".format(e)
+
+
+def settle_single_boss_tab(prefer_tab_id="", prefer_url="", session=SESSION,
+                           require_cards=True, ready_timeout=30.0, expect_query=True,
+                           timeout_wait=12, group_title="BOSS直聘投递"):
+
+
+
+
+
+
+
+
+    tid = str(prefer_tab_id or "") or get_target_tab_id(session)
+    if prefer_url:
+        ok_nav, new_tid, land = navigate_tab(prefer_url, tab_id=tid, session=session,
+                                             wait_range=(8, 10), group_title=group_title)
+        if not ok_nav:
+            return False, tid, "", "navigate_failed: 导航失败"
+        tid = new_tid or tid
+        time.sleep(0.8)
+
+    ok, tab_id, loc, detail = ensure_active_tab_ex(
+        session=session, timeout_wait=timeout_wait, expect_url=prefer_url or None,
+        require_cards=require_cards, cleanup=True, record_target=True,
+        target_tab_id=tid, ready_timeout=ready_timeout, expect_query=expect_query)
+    if not ok:
+        return False, tab_id or tid, loc, detail
+
+    left = list_zhipin_tabs(session)
+    if len(left) > 1:
+        print("[tab] ⚠ 清理后仍有 {0} 个 BOSS 页: {1}".format(
+            len(left), ", ".join(_tab_id(t) for t in left)))
+    return True, tab_id, loc, ""
 
 
 def ensure_active_tab(session=SESSION, timeout_wait=10, **kwargs):
@@ -1222,7 +1651,11 @@ class WebBridge:
         return []
 
     def close_tab(self, tab_id):
-        return self.api("close_tab", {"tabId": tab_id})
+
+        coerced = _coerce_tab_id_int(tab_id)
+        if coerced is None:
+            return {"ok": False, "error": "invalid tabId: %r" % (tab_id,)}
+        return self.api("close_tab", {"tabId": coerced})
 
     def extract_jobs(self):
         return extract_jobs(self.session)
@@ -1243,8 +1676,9 @@ class WebBridge:
     def list_zhipin_tabs(self):
         return list_zhipin_tabs(self.session)
 
-    def close_extra_zhipin_tabs(self, keep_tab_id="", keep_url=""):
-        return close_extra_zhipin_tabs(keep_tab_id, self.session, keep_url)
+    def close_extra_zhipin_tabs(self, keep_tab_id="", keep_url="", allow_close_borrowed=True):
+        return close_extra_zhipin_tabs(keep_tab_id, self.session, keep_url,
+                                      allow_close_borrowed=allow_close_borrowed)
 
     def set_target_tab(self, url):
         return set_target_tab(url, self.session)

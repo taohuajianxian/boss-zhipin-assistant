@@ -190,6 +190,9 @@ def build_report(progress_file="stream_progress.json", output_path="投递汇总
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>投递汇报 - {now}</title>
 <style>
+  .filters{{margin:6px 0 10px;display:flex;gap:10px;flex-wrap:wrap;align-items:center}}
+  .filters input,.filters select{{padding:6px 8px;border:1px solid #d0d7de;border-radius:6px;font-size:13px}}
+  .jid{{font-family:Consolas,monospace;font-size:12px;color:#57606a}}
 * {{ margin: 0; padding: 0; box-sizing: border-box; }}
 body {{ font-family: -apple-system, "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; background: #f5f5f5; color: #333; line-height: 1.6; }}
 .container {{ max-width: 900px; margin: 0 auto; padding: 20px; }}
@@ -258,8 +261,22 @@ tr:hover td {{ background: #fafafa; }}
 """
 
     if delivered:
-        html += """    <table>
-      <thead><tr><th>#</th><th>岗位名称</th><th>公司</th><th>薪资</th><th>行业</th><th>投递时间</th><th>佐证</th></tr></thead>
+
+
+
+        html += """    <div class="filters">
+      <input id="f-kw" type="text" placeholder="筛选：jobId / 公司 / 岗位">
+      <input id="f-date" type="date" title="按投递日期筛选">
+      <select id="f-ev">
+        <option value="">证据等级：全部</option>
+        <option value="strong">strong 有回执</option>
+        <option value="weak">weak 弱证据</option>
+        <option value="none">none 无证据</option>
+      </select>
+      <span id="f-count" class="note"></span>
+    </div>
+    <table id="t-delivered">
+      <thead><tr><th>#</th><th>Job ID</th><th>岗位名称</th><th>公司</th><th>薪资</th><th>行业</th><th>投递时间</th><th>证据</th><th>佐证</th></tr></thead>
       <tbody>
 """
 
@@ -277,14 +294,49 @@ tr:hover td {{ background: #fafafa; }}
                 _st = job.get("chat_state") or "unverified"
             _label = _STATE_LABEL.get(_st, "未核验")
             _cls = _STATE_CLASS.get(_st, "tag none")
-            _dt = (job.get("delivered_at") or "")[:16]
-            html += (f'      <tr><td>{i}</td><td>{_esc(job.get("title",""))}</td>'
+            _dt_raw = job.get("delivered_at") or ""
+            _dt = _dt_raw[:16]
+            _jid = str(job.get("jobId") or job.get("job_id") or job.get("id") or "")
+            _ev = str(job.get("evidence_level") or "") or "-"
+            _ev_cls = {"strong": "tag", "weak": "tag weak", "none": "tag none"}.get(_ev, "tag none")
+            html += (f'      <tr data-jid="{_esc(_jid)}" data-co="{_esc(job.get("company",""))}" '
+                     f'data-date="{_esc(_dt_raw[:10])}" data-ev="{_esc(_ev)}">'
+                     f'<td>{i}</td><td class="jid">{_esc(_jid) or "-"}</td>'
+                     f'<td>{_esc(job.get("title",""))}</td>'
                      f'<td>{_esc(job.get("company",""))}</td>'
                      f'<td>{_esc(job.get("salary",""))}</td>'
                      f'<td>{_esc(job.get("industry",""))}</td>'
                      f'<td>{_esc(_dt) or "-"}</td>'
+                     f'<td><span class="{_ev_cls}">{_esc(_ev)}</span></td>'
                      f'<td><span class="{_cls}">{_label}</span></td></tr>\n')
-        html += "    </tbody>\n  </table>\n"
+        html += """    </tbody>
+  </table>
+  <script>
+  (function(){
+    var kw=document.getElementById('f-kw'), dt=document.getElementById('f-date'),
+        ev=document.getElementById('f-ev'), cnt=document.getElementById('f-count'),
+        rows=Array.prototype.slice.call(document.querySelectorAll('#t-delivered tbody tr'));
+    function apply(){
+      var k=(kw.value||'').trim().toLowerCase(), d=(dt.value||'').trim(),
+          e=(ev.value||'').trim(), n=0;
+      rows.forEach(function(r){
+        var ok=true;
+        var hay=((r.dataset.jid||'')+' '+(r.dataset.co||'')+' '+(r.innerText||'')).toLowerCase();
+        if(k && hay.indexOf(k)<0) ok=false;
+        if(ok && d && (r.dataset.date||'')!==d) ok=false;
+        if(ok && e && (r.dataset.ev||'')!==e) ok=false;
+        r.style.display = ok ? '' : 'none';
+        if(ok) n++;
+      });
+      cnt.textContent = '显示 ' + n + ' / ' + rows.length + ' 条';
+    }
+    [kw,dt,ev].forEach(function(el){
+      el.addEventListener('input', apply); el.addEventListener('change', apply);
+    });
+    apply();
+  })();
+  </script>
+"""
     else:
         html += '    <div class="empty">暂无投递记录</div>\n'
 

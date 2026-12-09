@@ -62,6 +62,13 @@ _CHAT_KEEP_FIELDS = ("chat_verified", "chat_verified_at",
 
 
 
+_EVIDENCE_KEEP_FIELDS = ("evidence_level", "evidence_shot", "evidence_shot_at",
+                         "evidence_source")
+
+
+
+
+
 
 
 
@@ -280,9 +287,11 @@ def compute(work_dir=None, surface_patch=True):
         rec = {
             "jobId": jid,
             "title": r.get("title", ""),
-            "company": "",
-            "salary": "",
-            "industry": "",
+
+
+            "company": r.get("company", "") or "",
+            "salary": r.get("salary", "") or "",
+            "industry": r.get("industry", "") or "",
             "status": status,
             "detail": r.get("deliver_detail", "") or r.get("reason", ""),
             "decision": r.get("decision", ""),
@@ -296,6 +305,12 @@ def compute(work_dir=None, surface_patch=True):
 
             "evidence_pending": bool(r.get("evidence_pending")),
         }
+
+
+        for _ek in _EVIDENCE_KEEP_FIELDS:
+            _ev = r.get(_ek)
+            if _ev not in (None, ""):
+                rec[_ek] = _ev
 
 
 
@@ -362,6 +377,11 @@ def compute(work_dir=None, surface_patch=True):
             "unknown": len(b["unknown"]),
             "total": sum(len(v) for v in b.values()),
         }
+
+
+
+
+
 
 
 

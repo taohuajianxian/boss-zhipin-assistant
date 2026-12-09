@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 
 
 
@@ -229,6 +229,12 @@ DIRECTION_PRIORITY = USER_PROFILE.get("direction_priority", "")
 TARGET_CITY = USER_PROFILE.get("target_city", "")
 CITY_CODE = USER_PROFILE.get("city_code", "")
 MIN_SALARY_K = USER_PROFILE.get("min_salary_k", 0)
+
+
+
+if not MIN_SALARY_K:
+    print("[画像] ⚠ 未设置 min_salary_k（当前视为不限薪资），薪资门槛规则不生效；"
+          "如需限薪资请在 user_profile.json 填写真实底线（0/不填 = 不限，无隐含底线）")
 
 
 DAILY_TARGET = USER_PROFILE.get("daily_target", 50)

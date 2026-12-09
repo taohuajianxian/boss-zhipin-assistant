@@ -183,6 +183,61 @@ def describe(holder):
         holder.get("pid", "?"), holder.get("step", "?"), holder.get("started", "?"))
 
 
+_SIGNAL_HOOKED = {"done": False}
+
+
+def _install_signal_release():
+
+
+
+
+
+    if _SIGNAL_HOOKED["done"]:
+        return
+    _SIGNAL_HOOKED["done"] = True
+    try:
+        import signal as _sig
+
+        def _handler(signum, frame):
+
+
+
+
+
+            try:
+                _release_all()
+            except Exception:
+                pass
+
+            try:
+                _sig.signal(signum, _sig.SIG_DFL)
+            except Exception:
+                pass
+            raise SystemExit(128 + int(signum))
+
+        for _name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+            _s = getattr(_sig, _name, None)
+            if _s is None:
+                continue
+            try:
+                _sig.signal(_s, _handler)
+            except (ValueError, OSError):
+                pass
+    except Exception:
+        pass
+
+
+_LOCKS = []
+
+
+def _release_all():
+    for _l in list(_LOCKS):
+        try:
+            _l.release()
+        except Exception:
+            pass
+
+
 class RunLock(object):
 
 
@@ -190,12 +245,24 @@ class RunLock(object):
         self.path = path
         self.payload = payload
         self._released = False
+
+
+        _LOCKS.append(self)
         atexit.register(self.release)
+
+
+
+        _install_signal_release()
 
     def release(self):
         if self._released:
             return
         self._released = True
+
+        try:
+            _LOCKS.remove(self)
+        except ValueError:
+            pass
 
         holder = _read_holder(self.path)
         if holder.get("token") and holder.get("token") != self.payload.get("token"):
@@ -255,7 +322,11 @@ def acquire(step, path=None, note=""):
     except OSError:
         pass
     if _write_exclusive(target, payload):
-        print("[锁] 接管上一轮残留锁（原持有者已退出）: {0}".format(describe(holder)))
+
+
+        _orig_alive = _holder_alive(holder) if holder.get("pid") else False
+        print("[锁] 接管上一轮残留锁（{0}）: {1}".format(
+            "原持有者已退出" if not _orig_alive else "原持有者仍存活(!)", describe(holder)))
         return RunLock(target, payload), None
     return None, _read_holder(target)
 

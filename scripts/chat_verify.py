@@ -559,7 +559,7 @@ def read_conversations(with_scroll=True, scroll_rounds=3):
 
 
 def _config():
-    cfg = {'enabled': True, 'limit': 20}
+    cfg = {'enabled': True, 'limit': 0}
     try:
         from scripts.profile_loader import get_profile
         prof = get_profile() or {}
@@ -572,9 +572,13 @@ def _config():
         pass
     try:
         cfg['enabled'] = bool(cfg['enabled'])
-        cfg['limit'] = max(1, min(60, int(cfg['limit'])))
+
+
+        _lim = int(cfg['limit'])
     except Exception:
-        cfg = {'enabled': True, 'limit': 20}
+        cfg = {'enabled': True, 'limit': 0}
+        return cfg
+    cfg['limit'] = 0 if _lim <= 0 else min(60, _lim)
     return cfg
 
 
@@ -587,7 +591,9 @@ def run(work_dir, limit=0, force=False):
     if limit and limit > 0:
         take = int(limit)
     else:
-        take = int(cfg.get('limit') or 20)
+
+
+        take = int(cfg.get('limit') or 0)
 
     succ = load_recent_success(work_dir, take)
     if not succ:

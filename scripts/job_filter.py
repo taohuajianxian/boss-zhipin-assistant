@@ -21,6 +21,7 @@
 
 
 
+
 import os
 import re
 
@@ -40,7 +41,8 @@ HARD_EXCLUDE_TITLE = [
     "餐饮", "餐厅经理", "后厨", "厨师", "厨工",
     "餐饮服务员", "传菜", "洗碗", "火锅", "烧烤", "奶茶店", "饮品店", "烘焙店",
 
-    "网咖", "网吧", "电竞馆", "网管", "棋牌", "麻将", "台球",
+
+    "网咖", "网吧", "电竞馆", "网管", "麻将", "台球",
 
     "助理", "实习生", "实习", "管培实习生",
 ]
@@ -68,7 +70,7 @@ BASE_TITLE_EXCLUDE = [
     "保安", "保洁", "服务员", "收银员", "理货员", "搬运", "分拣员", "配送员",
     "外卖骑手", "网约车", "快递员", "司机", "地推", "拉新", "家教", "兼职",
     "日结", "小时工", "纯销售", "销售代表", "销售专员", "销售顾问", "房产中介",
-    "保健品会销", "主播", "娱乐主播", "带货主播", "招聘顾问", "RPO", "劳务派遣",
+    "保健品会销", "主播", "娱乐主播", "带货主播", "招聘顾问", "RPO",
 ]
 
 
@@ -122,6 +124,16 @@ LIVE_RECRUIT_PATTERN = re.compile(
 
 
 
+LEVEL_MISMATCH = ["总监", "副总", "副总裁", "VP", "vp", "总经理", "合伙人", "首席", "总负责人"]
+
+
+
+
+FIELD_EXEC = ["商场营运", "商场运营", "门店营运", "现场营运", "营运专员", "营运主管",
+              "营运经理", "督导", "巡检", "店务", "卖场", "现场管理", "楼层管理"]
+
+
+
 OPERATION_FUNCTIONS = [
     "运营", "策划", "管理", "主管", "经理", "专员", "店长", "操盘", "内容",
     "编辑", "增长", "投放", "投流", "产品", "营销", "市场", "品牌", "活动",
@@ -166,8 +178,18 @@ LOCATION_MARKERS = ["上班", "工作地", "工作地点", "工作城市", "驻�
 
 
 C_EXCLUDE_COMPANY = [
-    "人力资源", "人力", "劳务", "猎头", "猎聘", "人才服务", "人才中介",
-    "RPO", "外包服务", "众包", "招聘服务",
+    "人力资源", "人力", "劳务", "外包服务", "众包",
+]
+
+
+
+
+
+
+
+C_HEADHUNTER_COMPANY = [
+    "猎头", "猎聘", "人才服务", "人才中介",
+    "RPO", "招聘服务",
 ]
 
 
@@ -347,6 +369,23 @@ def _hit(text, words):
     return [w for w in words if w and w in text]
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+OFF_DIRECTION_DEFAULT = ()
+
+
 def _rule_screen_impl(job, profile=None):
 
 
@@ -452,6 +491,17 @@ def _rule_screen_impl(job, profile=None):
     hit = _hit(company, C_EXCLUDE_COMPANY + list(extra_c))
     if hit:
         return {"verdict": "REJECT", "reason": f"公司名含中介词「{'/'.join(hit[:2])}」", "rule": "公司硬排除"}
+
+
+
+
+
+    if p.get("prefer_no_headhunter", True):
+        hit = _hit(company, C_HEADHUNTER_COMPANY)
+        if hit:
+            return {"verdict": "REJECT",
+                    "reason": f"公司名含猎头/招聘代理词「{'/'.join(hit[:2])}」（画像 prefer_no_headhunter=true）",
+                    "rule": "猎头排除（画像开关）"}
     if p.get("anon_company_forbidden") and ANON_COMPANY_PATTERN.match(company):
         return {"verdict": "REJECT", "reason": f"公司名匿名指代「{company[:12]}」", "rule": "匿名代招"}
 
@@ -516,6 +566,14 @@ def _rule_screen_impl(job, profile=None):
                     "reason": f"薪资上限 {smax:g}K 低于门槛 {min_salary_k}K（{salary[:12]}）",
                     "rule": "薪资门槛"}
         if smin and smin < min_salary_k <= smax:
+
+
+            _headroom = p.get("salary_headroom_k") or 0
+            if _headroom and (smax - min_salary_k) < _headroom:
+                return {"verdict": "REJECT",
+                        "reason": (f"薪资 {smin:g}-{smax:g}K 上限仅越过门槛 {min_salary_k}K "
+                                   f"不足 {_headroom:g}K，实盘谈不到门槛（{salary[:12]}）"),
+                        "rule": "薪资勉强达标"}
             return {"verdict": "REVIEW",
                     "reason": f"薪资 {smin:g}-{smax:g}K 下限低于门槛，上限达标可谈",
                     "rule": "薪资可谈"}
@@ -523,6 +581,39 @@ def _rule_screen_impl(job, profile=None):
             return {"verdict": "REVIEW", "reason": f"薪资无法解析「{salary[:12]}」", "rule": "薪资待核"}
         if not smin and "面议" in salary:
             return {"verdict": "REVIEW", "reason": "面议薪资，需语义层确认", "rule": "面议"}
+
+
+
+
+
+
+    _off_words = p.get("off_direction_words") or OFF_DIRECTION_DEFAULT
+    _off_dir = _hit(title + " " + company + " " + industry, _off_words)
+    if _off_dir:
+        return {"verdict": "REJECT",
+                "reason": f"非目标行业「{'/'.join(_off_dir[:2])}」（画像 off_direction_words，{title[:16]}）",
+                "rule": "非目标行业"}
+
+
+
+
+
+
+
+
+
+
+    _tags = []
+    _lv = _hit(title, LEVEL_MISMATCH)
+    if _lv:
+        _tags.append(f"级别偏高「{_lv[0]}」")
+    _fe = _hit(title, FIELD_EXEC)
+    if _fe:
+        _tags.append(f"零售/门店现场执行「{_fe[0]}」")
+    if _tags:
+        return {"verdict": "REVIEW",
+                "reason": f"{'、'.join(_tags)}：需确认级别与职能匹配（{title[:16]}）",
+                "rule": "级别现场岗"}
 
 
 
@@ -566,7 +657,22 @@ def _rule_screen_impl(job, profile=None):
 
 
 
+
+
+
 CRITICAL_RULES = ["城市不符", "地点未取证", "薪资门槛", "岗类排除", "薪资可谈"]
+
+
+def critical_rules(profile=None):
+
+    rules = list(CRITICAL_RULES)
+    try:
+        _p = profile if profile is not None else USER_PROFILE
+        if (_p or {}).get("off_direction_words"):
+            rules.append("非目标行业")
+    except Exception:
+        pass
+    return rules
 
 _RULE_STATS = {"calls": 0, "hits": {}, "verdicts": {}}
 
@@ -601,7 +707,7 @@ def get_rule_stats():
     hits = dict(_RULE_STATS["hits"])
     registry = _rule_registry()
     zero = [r for r in registry if hits.get(r, 0) == 0]
-    critical_zero = [r for r in CRITICAL_RULES if hits.get(r, 0) == 0]
+    critical_zero = [r for r in critical_rules() if hits.get(r, 0) == 0]
     return {
         "source": RULES_SOURCE,
         "calls": _RULE_STATS["calls"],

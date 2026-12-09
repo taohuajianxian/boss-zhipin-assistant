@@ -54,6 +54,12 @@ from scripts.webbridge_client import (
     SESSION, navigate, evaluate, scroll_page,
     ensure_active_tab, ensure_active_tab_ex, set_target_tab, get_target_tab,
     health_check, extract_jobs, parse_salary_max,
+
+
+    JOB_CARD_SELECTOR, extract_jobs_detail, get_target_tab_id,
+    navigate_tab, settle_single_boss_tab,
+
+    job_card_count,
 )
 from scripts.surface_cache import KEEP_FIELDS, append_cache
 
@@ -69,8 +75,19 @@ MAX_SCROLLS_PER_BATCH = 8
 RENDER_WAIT = 3
 
 
-MAX_TOTAL_SCROLLS = 80
+MAX_TOTAL_SCROLLS = 200
 STABLE_THRESHOLD = 4
+
+
+RECOMMEND_POOL_TARGET = 450
+
+
+def _pool_target():
+
+    try:
+        return int((_state or {}).get("pool_target") or RECOMMEND_POOL_TARGET)
+    except (TypeError, ValueError):
+        return RECOMMEND_POOL_TARGET
 
 
 
@@ -90,6 +107,7 @@ _state = {
     "batch_num": 0,
     "page_num": 1,
     "page_base": 0,
+    "pool_target": RECOMMEND_POOL_TARGET,
 }
 
 
@@ -135,26 +153,18 @@ def navigate_to_recommend(city_code=_PROFILE_CITY):
 
     url = RECOMMEND_URL
 
-    from scripts.webbridge_client import clear_target_tab, set_target_tab, evaluate as _ev
-    clear_target_tab()
 
-    ok, _tab_id, _tab_url, _detail = ensure_active_tab_ex(cleanup=True)
+
+
+
+    ok, tab_id, land, detail = settle_single_boss_tab(
+        prefer_tab_id=get_target_tab_id(), prefer_url=url,
+        require_cards=True, ready_timeout=30.0, expect_query=False,
+        timeout_wait=12)
     if not ok:
-        print(f"[导航] ERROR: 无法建立独立 BOSS 标签页 ({_detail})")
+        print(f"[导航] ERROR: 无法建立 BOSS 推荐页 ({detail})")
         return False
-    print(f"[导航] {url}")
-    navigate(url, wait_range=(8, 10))
-
-    _landing = _ev("window.location.href") or ""
-    if _landing:
-        set_target_tab(_landing)
-
-    current_url = evaluate("window.location.href") or ""
-    if "jobs" not in current_url and "ka=header-jobs" not in current_url:
-        print(f"[警告] 当前URL可能不在推荐页: {current_url}")
-        return False
-
-    time.sleep(2)
+    print(f"[导航] {url} → tab={tab_id} {land[:90]}")
 
     card_count = _count_cards()
     if card_count == 0:
@@ -170,16 +180,55 @@ def navigate_to_recommend(city_code=_PROFILE_CITY):
 
 def _count_cards():
 
-    result = evaluate("""
-    (function(){
-        var cards = document.querySelectorAll('.job-card-wrap');
-        return cards.length.toString();
-    })()
-    """) or "0"
+
+
+
+
+
+
+
     try:
-        return int(result)
-    except (ValueError, TypeError):
+        return int(job_card_count())
+    except Exception:
         return 0
+
+
+def _force_load_pool(max_rounds=8):
+
+    gained = 0
+    for i in range(max_rounds):
+        if _state["total_scrolls"] >= MAX_TOTAL_SCROLLS:
+            print(f"[分批] 强化加载中止：已达滚动上限 {MAX_TOTAL_SCROLLS} 次")
+            break
+        scroll_page()
+        _state["total_scrolls"] += 1
+        time.sleep(2.0)
+        cur = _count_cards()
+        delta = cur - _state["total_cards"]
+        if delta > 0:
+            print(f"[分批] 强化加载第{i + 1}轮: 卡片{cur} (新增{delta})，继续逼近池容量")
+            _state["total_cards"] = cur
+            gained += delta
+            if cur >= _pool_target():
+                break
+        else:
+            print(f"[分批] 强化加载第{i + 1}轮: 卡片{cur} (无新增)")
+    _save_state()
+    return gained
+
+
+def _card_diag():
+
+
+
+
+
+    try:
+        d = extract_jobs_detail()
+        return int(d.get("total") or 0), int(d.get("parsed") or 0), int(d.get("failed") or 0)
+    except Exception as e:
+        print(f"[分批] ⚠ 解析诊断失败: {e}")
+        return 0, 0, 0
 
 
 def _check_end_marker():
@@ -395,6 +444,13 @@ def scroll_next_batch(cache_file="surface_cache.json"):
 
     _load_state()
 
+    if _state["exhausted"] and int(_state["total_cards"] or 0) < _pool_target():
+        print(f"[分批] ⚠ 旧状态标记为已穷尽，但池容量仅 {_state['total_cards']}/{_pool_target()}: "
+              f"原因为「{_state['exhaust_reason']}」。按池容量指标撤销穷尽标记，继续加载")
+        _state["exhausted"] = False
+        _state["exhaust_reason"] = ""
+        _save_state()
+
     if _state["exhausted"]:
         print(f"[分批] 已穷尽({_state['exhaust_reason']})，不再滚动")
         print(f"[分批] 累计提取 {_state['total_extracted']} 条，总滚动 {_state['total_scrolls']} 次")
@@ -425,6 +481,21 @@ def scroll_next_batch(cache_file="surface_cache.json"):
     while batch_scrolls < MAX_SCROLLS_PER_BATCH:
 
         if _state["total_scrolls"] >= MAX_TOTAL_SCROLLS:
+            if int(_state["total_cards"] or 0) < _pool_target():
+                _cur = int(_state["total_cards"] or 0)
+                print(f"[分批] ⛔ 滚动预算用尽，但池容量仅 {_cur}/{_pool_target()}，"
+                      f"不判穷尽、不允许换关键词；请检查页面是否掉登录或渲染异常")
+                _save_state()
+                return {
+                    "batch_num": batch_num,
+                    "new_jobs": [],
+                    "new_count": 0,
+                    "total_extracted": _state["total_extracted"],
+                    "total_cards": _cur,
+                    "exhausted": False,
+                    "exhaust_reason": "",
+                    "error": f"scroll_budget_exhausted: {_cur}/{_pool_target()}",
+                }
             _state["exhausted"] = True
             _state["exhaust_reason"] = f"达到全局滚动上限{MAX_TOTAL_SCROLLS}次"
             print(f"[分批] {_state['exhaust_reason']}")
@@ -438,8 +509,31 @@ def scroll_next_batch(cache_file="surface_cache.json"):
                 batch_scrolls = 0
                 from_index = _state["total_extracted"] - _page_base
                 continue
+            _cur_marker = _count_cards()
+            if _cur_marker > _state["total_cards"]:
+                _state["total_cards"] = _cur_marker
+            if int(_state["total_cards"] or 0) < _pool_target():
+                print(f"[分批] ⛔ 出现底部标记，但池容量仅 {_state['total_cards']}/{_pool_target()}，"
+                      f"不判穷尽、不换关键词；执行强化加载")
+                _gain = _force_load_pool()
+                if _gain > 0:
+                    stable_count = 0
+                    batch_scrolls = 0
+                    from_index = _state["total_extracted"] - _page_base
+                    continue
+                _save_state()
+                return {
+                    "batch_num": batch_num,
+                    "new_jobs": [],
+                    "new_count": 0,
+                    "total_extracted": _state["total_extracted"],
+                    "total_cards": _state["total_cards"],
+                    "exhausted": False,
+                    "exhaust_reason": "",
+                    "error": f"pool_incomplete: {_state['total_cards']}/{_pool_target()}",
+                }
             _state["exhausted"] = True
-            _state["exhaust_reason"] = "检测到底部标记"
+            _state["exhaust_reason"] = f"检测到底部标记且已达池容量{_pool_target()}"
             print(f"[分批] {_state['exhaust_reason']}")
             _save_state()
             break
@@ -491,8 +585,49 @@ def scroll_next_batch(cache_file="surface_cache.json"):
                         "exhaust_reason": "",
                         "error": "no_cards",
                     }
+
+
+
+                _t, _p, _f = _card_diag()
+                if _f > 0:
+                    print(f"[分批] ⛔ 卡片{_t}张、解析成功{_p}条、解析失败{_f}条，"
+                          f"疑似页面结构变化；本次不判穷尽，也不改关键词")
+                    _save_state()
+                    return {
+                        "batch_num": batch_num,
+                        "new_jobs": [],
+                        "new_count": 0,
+                        "total_extracted": _state["total_extracted"],
+                        "total_cards": _t,
+                        "exhausted": False,
+                        "exhaust_reason": "",
+                        "error": f"parse_failed: 失败{_f}/{_t}",
+                    }
+                _target = _pool_target()
+                if int(current_cards or 0) < _target:
+                    print(f"[分批] ⛔ 池容量未达标: 当前 {int(current_cards or 0)}/{_target} 张。"
+                          f"连续无新增不等于穷尽，不判穷尽、不允许换关键词，执行强化加载")
+                    _gain = _force_load_pool()
+                    if _gain > 0:
+                        print(f"[分批] 强化加载新增 {_gain} 张，继续滚动逼近 {_target}")
+                        stable_count = 0
+                        batch_scrolls = 0
+                        continue
+                    print(f"[分批] ⛔ 强化加载后仍停在 {_state['total_cards']}/{_target}，"
+                          f"本次不判穷尽、不换关键词；请人工确认推荐页是否正常（掉登录/风控）")
+                    _save_state()
+                    return {
+                        "batch_num": batch_num,
+                        "new_jobs": [],
+                        "new_count": 0,
+                        "total_extracted": _state["total_extracted"],
+                        "total_cards": _state["total_cards"],
+                        "exhausted": False,
+                        "exhaust_reason": "",
+                        "error": f"pool_incomplete: {_state['total_cards']}/{_target}",
+                    }
                 _state["exhausted"] = True
-                _state["exhaust_reason"] = f"连续{STABLE_THRESHOLD}次无新增"
+                _state["exhaust_reason"] = f"连续{STABLE_THRESHOLD}次无新增且已达池容量{_target}"
                 print(f"[分批] {_state['exhaust_reason']}")
                 _save_state()
                 break
@@ -520,8 +655,12 @@ def scroll_next_batch(cache_file="surface_cache.json"):
     else:
         print(f"[分批] 第{batch_num}批无新岗位")
         if not _state["exhausted"]:
-            _state["exhausted"] = True
-            _state["exhaust_reason"] = "本批无新岗位"
+            if int(_state["total_cards"] or 0) < _pool_target():
+                print(f"[分批] ⛔ 本批无新岗位，但池容量仅 {_state['total_cards']}/{_pool_target()}，"
+                      f"不判穷尽、不换关键词；请重跑 --step next-batch 继续加载")
+            else:
+                _state["exhausted"] = True
+                _state["exhaust_reason"] = f"本批无新岗位且已达池容量{_pool_target()}"
 
 
     _save_state()

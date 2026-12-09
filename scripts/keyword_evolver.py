@@ -237,7 +237,7 @@ def evaluate_page_results():
     return result
 
 
-def record_keyword_yield(keyword, total, deliverable):
+def record_keyword_yield(keyword, total, deliverable, delivered=0):
 
 
 
@@ -257,6 +257,9 @@ def record_keyword_yield(keyword, total, deliverable):
         rec = state.setdefault('keyword_yield', {}).setdefault(kw, {})
         rec['total'] = int(rec.get('total') or 0) + int(total or 0)
         rec['deliverable'] = int(rec.get('deliverable') or 0) + int(deliverable or 0)
+
+
+        rec['delivered'] = int(rec.get('delivered') or 0) + int(delivered or 0)
         rec['at'] = time.strftime('%Y-%m-%d %H:%M:%S')
         save_page_state(state)
     except Exception as e:
@@ -314,13 +317,26 @@ def get_next_keyword():
         print(f"[进化] ⚠ 跳过 {len(barren)} 个零产出关键词（跑过但一条可投都没有）: "
               f"{', '.join(barren[:5])}")
     _unknown = [kw for kw, _r in usable if kw not in (state.get('keyword_yield') or {})]
-    _known = sorted([(kw, _r) for kw, _r in usable
-                     if kw in (state.get('keyword_yield') or {})],
-                    key=lambda x: x[1], reverse=True)
-    ordered = _unknown + [kw for kw, _r in _known]
+    _yield_tbl = state.get('keyword_yield') or {}
+
+    def _rate(kw):
+
+
+        r = _yield_tbl.get(kw) or {}
+        t = int(r.get('total') or 0)
+        if t <= 0:
+            return (0.0, 0.0)
+        return (int(r.get('delivered') or 0) / float(t),
+                int(r.get('deliverable') or 0) / float(t))
+
+    _known = sorted([kw for kw, _r in usable if kw in _yield_tbl],
+                    key=_rate, reverse=True)
+    ordered = _unknown + _known
     if _known:
-        print("[进化] 历史产出比排序: " + ", ".join(
-            f"{kw}({r*100:.0f}%)" for kw, r in _known[:5]))
+        print("[进化] 历史产出率排序（词: 投出/候选）: " + ", ".join(
+            "{0}({1}/{2})".format(kw, int(_yield_tbl.get(kw, {}).get('delivered') or 0),
+                                  int(_yield_tbl.get(kw, {}).get('total') or 0))
+            for kw in _known[:5]))
 
     if ordered:
         return ordered[0]
@@ -360,6 +376,41 @@ def mark_keyword_tried(keyword):
 
 
 
+def recommend_pool_gate():
+
+
+
+
+
+
+
+    try:
+        ps = load_page_state() or {}
+    except Exception:
+        ps = {}
+    try:
+        from scripts.recommend_loader import (
+            get_state, is_exhausted, RECOMMEND_POOL_TARGET,
+        )
+    except ImportError:
+        from recommend_loader import (
+            get_state, is_exhausted, RECOMMEND_POOL_TARGET,
+        )
+    st = get_state() or {}
+    cards = int(st.get("total_cards", 0) or 0)
+    need = int(st.get("pool_target", RECOMMEND_POOL_TARGET) or RECOMMEND_POOL_TARGET)
+    if str(ps.get("page_type") or "") == "search":
+        return True, cards, need, "已在关键词搜索模式，推荐页此前已过门禁"
+    if cards >= need:
+        return True, cards, need, f"推荐页已滚满 {cards}/{need}"
+    try:
+        if is_exhausted():
+            return True, cards, need, f"推荐页已判穷尽 {cards}/{need}"
+    except Exception:
+        pass
+    return False, cards, need, f"推荐页未滚满 {cards}/{need}"
+
+
 def navigate_to_search(keyword, city_code=_PROFILE_CITY):
 
 
@@ -389,44 +440,34 @@ def navigate_to_search(keyword, city_code=_PROFILE_CITY):
     encoded_kw = quote(keyword)
     url = SEARCH_URL_TEMPLATE.format(keyword=encoded_kw, city=city_code)
 
-    print(f"[搜索] 导航到搜索结果页: {keyword}")
-    print(f"[搜索] URL: {url}")
 
 
-    from scripts.webbridge_client import clear_target_tab, set_target_tab, evaluate as _ev
-    clear_target_tab()
 
-    _ok, _tid, _turl, _detail = ensure_active_tab_ex(cleanup=True)
-    if not _ok:
-        print(f"[搜索] ERROR: 无法建立独立 BOSS 标签页 ({_detail})")
+
+
+    from scripts.webbridge_client import get_target_tab_id, settle_single_boss_tab, JOB_CARD_SELECTOR
+
+    ok, tab_id, land, detail = settle_single_boss_tab(
+        prefer_tab_id=get_target_tab_id(), prefer_url=url,
+        require_cards=True, ready_timeout=30.0, expect_query=True,
+        timeout_wait=12, group_title="BOSS直聘投递")
+    if not ok:
+
+        print(f"[搜索] ERROR: 搜索结果页未就绪 ({detail})")
         return False, keyword
-
-    navigate(url, wait_range=(8, 10))
-
-
-    _landing = evaluate("window.location.href") or ""
-    if _landing:
-        set_target_tab(_landing)
-
-
-    current_url = evaluate("window.location.href") or ""
-    if "query=" not in current_url and "job" not in current_url:
-        print(f"[搜索] 警告: 当前URL可能不在搜索页: {current_url}")
-        return False, keyword
-
-    time.sleep(2)
+    print(f"[搜索] 已到达搜索页 tab={tab_id} {land[:100]}")
 
 
     result = evaluate("""
     (function(){
-        var cards = document.querySelectorAll('.job-card-wrap');
+        var cards = document.querySelectorAll(%s);
         var noResult = document.querySelector('.search-no-result, .empty');
         return JSON.stringify({
             card_count: cards.length,
             has_no_result: noResult ? true : false
         });
     })()
-    """) or "{}"
+    """ % json.dumps(JOB_CARD_SELECTOR)) or "{}"
 
     try:
         data = json.loads(result)
@@ -523,6 +564,7 @@ def main():
                         help="evaluate=评估页面结果 / next-keyword=获取下一个关键词 / navigate=导航到搜索页 / add-keyword=添加新关键词 / reset=重置 / status=查看状态")
     parser.add_argument("--keyword", default="", help="搜索关键词 (navigate/add-keyword时需要)")
     parser.add_argument("--city", default=_PROFILE_CITY, help="城市编码")
+    parser.add_argument("--force", action="store_true", help="调试用：跳过推荐页穷尽门禁（推荐页未滚满也允许进关键词搜索）")
     args = parser.parse_args()
 
     if args.action == 'evaluate':
@@ -541,6 +583,17 @@ def main():
         if not args.keyword:
             print("ERROR: 需要 --keyword 参数")
             sys.exit(1)
+        _gate_ok, _cards, _need, _hint = recommend_pool_gate()
+        if not _gate_ok and not getattr(args, 'force', False):
+            print(f"⛔ 拒绝进入关键词搜索: 推荐页还没看完（{_cards}/{_need}）")
+            print(f"   口径: 每次搜关键词之前，必须先把推荐页滚满 {_need} 个（=推荐页看完），才允许去搜关键词。")
+            print(f"   投递本身不受此限，受限的只是「进入关键词搜索」这一步。")
+            print(f"★ 下一步: python scripts/serial_loop.py --step next-batch")
+            sys.exit(1)
+        if not _gate_ok:
+            print(f"⚠ 已用 --force 跳过推荐页穷尽门禁（{_cards}/{_need}）")
+        elif _hint:
+            print(f"· 门禁放行: {_hint}")
         ok, clean_kw = navigate_to_search(args.keyword, args.city)
         if ok:
             mark_keyword_tried(clean_kw)
