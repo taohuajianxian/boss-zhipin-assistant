@@ -53,11 +53,6 @@ _STATUS_RANK = {"success": 5, "failed": 4, "skipped": 3, "rejected": 2, "unknown
 
 
 
-_CHAT_KEEP_FIELDS = ("chat_verified", "chat_verified_at",
-                     "chat_evidence", "chat_evidence_at",
-                     "chat_state", "chat_state_at",
-                     "evidence_pending")
-
 
 
 
@@ -70,20 +65,6 @@ _EVIDENCE_KEEP_FIELDS = ("evidence_level", "evidence_shot", "evidence_shot_at",
 
 
 
-
-
-CHAT_VERIFIED = "verified"
-CHAT_WEAK = "weak"
-CHAT_MISSING = "missing"
-CHAT_UNVERIFIED = "unverified"
-CHAT_STATES = (CHAT_VERIFIED, CHAT_WEAK, CHAT_MISSING, CHAT_UNVERIFIED)
-_STATE_TO_EVIDENCE = {CHAT_VERIFIED: "strong", CHAT_WEAK: "weak",
-                      CHAT_MISSING: "none", CHAT_UNVERIFIED: "none"}
-
-
-
-
-_STATE_RANK = {CHAT_UNVERIFIED: 0, CHAT_MISSING: 1, CHAT_WEAK: 2, CHAT_VERIFIED: 3}
 
 
 def today_str():
@@ -108,32 +89,6 @@ def day_of(rec):
             return v[:10]
     return ""
 
-
-def derive_chat_state(rec):
-
-
-
-
-
-
-    if not isinstance(rec, dict):
-        return CHAT_UNVERIFIED
-    cands = []
-    st = str(rec.get("chat_state") or "")
-    if st in CHAT_STATES:
-        cands.append(st)
-    if rec.get("chat_verified") is True:
-        cands.append(CHAT_VERIFIED)
-    ev = str(rec.get("chat_evidence") or "")
-    if ev == "strong":
-        cands.append(CHAT_VERIFIED)
-    elif ev == "weak":
-        cands.append(CHAT_WEAK)
-    if rec.get("chat_verified") is False and rec.get("chat_evidence_at"):
-        cands.append(CHAT_MISSING)
-    if not cands:
-        return CHAT_UNVERIFIED
-    return max(cands, key=lambda s: _STATE_RANK.get(s, 0))
 
 _SUCCESS_WORDS = ("投递成功", "已发送招呼", "success", "delivered")
 
@@ -189,32 +144,6 @@ def _merge_record(store, job_id, status, payload):
         for k, v in payload.items():
             if not cur.get(k) and v:
                 cur[k] = v
-
-
-def _load_chat_marks(work_dir=None):
-
-
-
-
-
-    prev = _load_json(_resolve(work_dir, UNIFIED_FILE), {}) or {}
-    if not isinstance(prev, dict):
-        return {}
-    marks = {}
-    for key in ("delivered", "failed", "rejected"):
-        rows = prev.get(key) or []
-        if not isinstance(rows, list):
-            continue
-        for rec in rows:
-            if not isinstance(rec, dict):
-                continue
-            jid = rec.get("jobId") or rec.get("job_id")
-            if not jid:
-                continue
-            keep = {f: rec[f] for f in _CHAT_KEEP_FIELDS if f in rec}
-            if keep:
-                marks.setdefault(jid, {}).update(keep)
-    return marks
 
 
 def compute(work_dir=None, surface_patch=True):
@@ -303,7 +232,6 @@ def compute(work_dir=None, surface_patch=True):
 
 
 
-            "evidence_pending": bool(r.get("evidence_pending")),
         }
 
 
@@ -316,11 +244,6 @@ def compute(work_dir=None, surface_patch=True):
 
 
 
-        for _ck in ("chat_state", "chat_verified", "chat_evidence",
-                    "chat_evidence_at", "chat_verified_at"):
-            _cv = r.get(_ck)
-            if _cv is not None and _cv != "":
-                rec[_ck] = _cv
         if jid in store:
             if store[jid].get("status") != status:
                 conflicts += 1
@@ -340,13 +263,6 @@ def compute(work_dir=None, surface_patch=True):
 
 
 
-    chat_marks = _load_chat_marks(work_dir)
-    if chat_marks:
-        for jid, rec in store.items():
-            marks = chat_marks.get(jid)
-            if marks:
-                rec.update(marks)
-
     def _bucket(records):
         out = {"success": [], "failed": [], "skipped": [], "rejected": [], "unknown": []}
         for rec in records:
@@ -356,12 +272,6 @@ def compute(work_dir=None, surface_patch=True):
 
     for _rec in store.values():
         if _rec.get("status") == "success":
-            _st = derive_chat_state(_rec)
-            _rec["chat_state"] = _st
-            if _st in (CHAT_VERIFIED, CHAT_WEAK):
-                _rec["chat_evidence"] = _STATE_TO_EVIDENCE[_st]
-            else:
-                _rec["chat_evidence"] = str(_rec.get("chat_evidence") or "none")
             _rec["delivered_day"] = day_of(_rec)
 
     all_records = list(store.values())
@@ -385,15 +295,6 @@ def compute(work_dir=None, surface_patch=True):
 
 
 
-
-    ev_dist = {"strong": 0, "weak": 0, "none": 0}
-    for _r in cum["success"]:
-        _lvl = str(_r.get("chat_evidence") or "none")
-        ev_dist[_lvl if _lvl in ev_dist else "none"] += 1
-
-
-
-
     _today = today_str()
     _today_ok = [r for r in cum["success"] if r.get("delivered_day") == _today]
     _undated = [r for r in cum["success"] if not r.get("delivered_day")]
@@ -408,39 +309,15 @@ def compute(work_dir=None, surface_patch=True):
 
 
 
-    _today_unrefreshed = [r for r in _today_ok if derive_chat_state(r) == CHAT_MISSING]
-    _cum_unrefreshed = [r for r in cum["success"] if derive_chat_state(r) == CHAT_MISSING]
     today = {
         "date": _today,
         "success": len(_today_ok),
         "success_effective": len(_today_ok),
-        "ghost": 0,
-        "unrefreshed": len(_today_unrefreshed),
         "failed": len([r for r in cum["failed"] if day_of(r) == _today]),
         "undated_success": len(_undated),
     }
 
 
-    chat_dist = {k: 0 for k in CHAT_STATES}
-    for _r in cum["success"]:
-        chat_dist[derive_chat_state(_r)] += 1
-
-
-
-
-
-
-    _pending = [r for r in cum["success"] if r.get("evidence_pending")]
-
-
-
-    _pending_open = [r for r in _pending
-                     if derive_chat_state(r) not in (CHAT_VERIFIED, CHAT_MISSING)]
-    evidence_pending = {
-        "pending_success": len(_pending),
-        "pending_open": len(_pending_open),
-        "today_open": len([r for r in _pending_open if r.get("delivered_day") == _today]),
-    }
 
     return {
         "cumulative": _counts(cum),
@@ -449,13 +326,7 @@ def compute(work_dir=None, surface_patch=True):
         "delivered": sorted(cum["success"], key=lambda r: r.get("index") or 0),
         "failed": cum["failed"],
         "rejected": cum["rejected"],
-        "evidence_dist": ev_dist,
-        "evidence_dist_total": len(cum["success"]),
         "today": today,
-        "ghost_total": 0,
-        "unrefreshed_total": len(_cum_unrefreshed),
-        "chat_dist": chat_dist,
-        "evidence_pending": evidence_pending,
         "sources": {
             "stream_raw": raw_stream,
             "serial_raw": raw_serial,

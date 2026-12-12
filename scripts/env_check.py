@@ -405,7 +405,7 @@ def auto_repair():
         return False
 
     print("[修复] 尝试重新建立标签页...")
-    ok, _tid, _loc, _detail = ensure_active_tab_ex(cleanup=True)
+    ok, _tid, _loc, _detail = ensure_active_tab_ex(cleanup=True, fresh_tab=True)
     if ok:
         print(f"[修复] 标签页已恢复: {_loc}")
         return True

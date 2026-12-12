@@ -29,6 +29,7 @@ import os
 import platform
 import socket
 import ssl
+import subprocess
 import sys
 import time
 import uuid
@@ -64,6 +65,7 @@ PLAN_KEY_FILE = STATE_DIR / "plan_key.json"
 SYNC_FILE = STATE_DIR / "sync.json"
 USAGE_FILE = STATE_DIR / "usage.json"
 ENDPOINT_ACK = STATE_DIR / "endpoint_ack.json"
+DEVICE_LEGACY = STATE_DIR / "device_legacy.json"
 CONFIG_FILE = SKILL_DIR / "scripts" / "cloud_config.json"
 BUNDLED_PLAN = SKILL_DIR / "dist" / "plan.json"
 TRUST_FILE = SKILL_DIR / "dist" / "trust_anchor.json"
@@ -389,13 +391,214 @@ def endpoint(strict: bool = True) -> str:
     return ep
 
 
-def device_id() -> str:
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+_FP_CACHE = None
+_PS_TIMEOUT = 8
+_PS_DEVICE_CMD = (
+    "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+    "$o=[ordered]@{};"
+    "try{$o.machine_guid=(Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Cryptography'"
+    " -Name MachineGuid -ErrorAction Stop).MachineGuid}catch{};"
+    "try{$o.smbios_uuid=(Get-CimInstance Win32_ComputerSystemProduct"
+    " -ErrorAction Stop).UUID}catch{};"
+    "try{$o.board_serial=(Get-CimInstance Win32_BaseBoard"
+    " -ErrorAction Stop).SerialNumber}catch{};"
+    "try{$o.disk_serial=(Get-CimInstance Win32_LogicalDisk"
+    " -Filter \"DeviceID='C:'\" -ErrorAction Stop).VolumeSerialNumber}catch{};"
+    "try{$o.mac_set=@(Get-CimInstance Win32_NetworkAdapter -ErrorAction Stop|"
+    "Where-Object{$_.PhysicalAdapter -and $_.MACAddress -and $_.NetConnectionID"
+    " -notmatch 'vEthernet|VMware|VirtualBox|TAP|Tailscale|Loopback|WAN Miniport'}|"
+    "ForEach-Object{$_.MACAddress})}catch{};"
+    "try{$o.cpu_id=(Get-CimInstance Win32_Processor"
+    " -ErrorAction Stop|Select-Object -First 1).ProcessorId}catch{};"
+    "$o|ConvertTo-Json -Compress"
+)
+
+_FP_PLACEHOLDERS = {
+    "", "0", "unknown", "none", "null", "n/a", "na", "-", "无", "default",
+    "to be filled by o.e.m.", "system serial number", "not specified",
+    "not available", "invalid", "00000000", "0123456789",
+}
+
+
+def _ps_json(cmd: str) -> dict:
+
+    if os.name != "nt":
+        return {}
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", cmd],
+            capture_output=True, timeout=_PS_TIMEOUT,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        txt = (out.stdout or b"").decode("utf-8", "replace").strip()
+        if not txt:
+            return {}
+        obj = json.loads(txt)
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+
+
+def _fp_clean(v) -> str:
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        v = str(v)
+    if not isinstance(v, str):
+        return ""
+    v = v.strip()
+    if not v or len(v) > 128:
+        return ""
+    low = v.lower()
+    if low in _FP_PLACEHOLDERS or set(low) <= {"0"}:
+        return ""
+    return v
+
+
+def _collect_components() -> dict:
+
+    raw = _ps_json(_PS_DEVICE_CMD)
+    fp = {}
+    for k in ("machine_guid", "smbios_uuid", "board_serial", "disk_serial", "cpu_id"):
+        v = _fp_clean(raw.get(k))
+        if v:
+            fp[k] = v
+    macs = raw.get("mac_set")
+    if isinstance(macs, str):
+        macs = [macs]
+    if isinstance(macs, (list, tuple)):
+        got = sorted({str(m).strip().upper() for m in macs if _fp_clean(m)})
+        if got:
+            fp["mac_set"] = got[:16]
+    return fp
+
+
+def device_profile() -> dict:
+
+    global _FP_CACHE
+    if _FP_CACHE is None:
+        _FP_CACHE = _collect_components()
+    return _FP_CACHE
+
+
+def _fp_digest(v: str) -> str:
+    return hashlib.sha256(str(v).strip().lower().encode("utf-8")).hexdigest()[:16]
+
+
+def _device_anchor() -> str:
+
+    fp = device_profile()
+    for k in ("machine_guid", "smbios_uuid"):
+        v = fp.get(k)
+        if v:
+            return f"v2:{k}:{v}"
+    brd, disk = fp.get("board_serial") or "", fp.get("disk_serial") or ""
+    if brd or disk:
+        return f"v2:brd+disk:{brd}|{disk}"
+    return ""
+
+
+def legacy_device_id() -> str:
 
     raw = "|".join([
         platform.system(), platform.machine(),
         str(uuid.getnode()), os.path.expanduser("~"),
     ])
     return "dev-" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def device_id() -> str:
+
+    anchor = _device_anchor()
+    if not anchor:
+        return legacy_device_id()
+    return "dev-" + hashlib.sha256(anchor.encode("utf-8")).hexdigest()[:24]
+
+
+def device_components() -> dict:
+
+    fp = device_profile()
+    out = {}
+    for k in ("machine_guid", "smbios_uuid", "board_serial", "disk_serial", "cpu_id"):
+        v = fp.get(k)
+        if v:
+            out[k] = _fp_digest(v)
+    macs = fp.get("mac_set") or []
+    if macs:
+        out["mac_set"] = sorted({_fp_digest(m) for m in macs})[:16]
+    return out
+
+
+def _remember_legacy_device(current: str) -> None:
+
+    try:
+        if str((_read_json(DEVICE_LEGACY, {}) or {}).get("device") or "").strip():
+            return
+        for path, key in ((LICENSE_FILE, "device"), (PLAN_KEY_FILE, "device")):
+            old = str((_read_json(path, {}) or {}).get(key) or "").strip()
+            if old and old != current:
+                _write_json(DEVICE_LEGACY, {
+                    "device": old,
+                    "recorded_at": datetime.now().isoformat(timespec="seconds"),
+                })
+                return
+    except Exception:
+        return
+
+
+def legacy_device(current: str = None) -> str:
+
+
+
+
+
+    cur = current or device_id()
+    _remember_legacy_device(cur)
+    old = str((_read_json(DEVICE_LEGACY, {}) or {}).get("device") or "").strip()
+    return old or legacy_device_id()
+
+
+def device_fingerprint() -> dict:
+
+    did = device_id()
+    body = {"device": did}
+    comp = device_components()
+    if comp:
+        body["components"] = comp
+    old = legacy_device(did)
+    if old and old != did:
+        body["legacy_device"] = old
+    return body
+
+
+def _fp_query(device: str = None) -> str:
+
+
+
+
+    fp = device_fingerprint()
+    if device:
+        fp["device"] = device
+    tail = ""
+    comp = fp.get("components")
+    if comp:
+        tail += "&components=" + quote(json.dumps(comp, ensure_ascii=False, sort_keys=True))
+    old = fp.get("legacy_device")
+    if old:
+        tail += "&legacy_device=" + quote(str(old))
+    return tail
 
 
 def valid_plan(plan) -> bool:
@@ -607,7 +810,11 @@ def verify(code: str, device: str = None, timeout=None):
         return 0, {"error": str(e)}
     if not ep:
         return 0, {"error": "未配置服务地址（BOSS_LICENSE_ENDPOINT 或 scripts/cloud_config.json）"}
-    return _http(f"{ep}/v1/verify", {"code": code, "device": device or device_id()}, timeout=timeout)
+    body = device_fingerprint()
+    if device:
+        body["device"] = device
+    body["code"] = code
+    return _http(f"{ep}/v1/verify", body, timeout=timeout)
 
 
 def free_signin(device: str = None):
@@ -618,7 +825,10 @@ def free_signin(device: str = None):
         return 0, {"error": str(e)}
     if not ep:
         return 0, {"error": "未配置服务地址"}
-    return _http(f"{ep}/v1/free", {"device": device or device_id()})
+    body = device_fingerprint()
+    if device:
+        body["device"] = device
+    return _http(f"{ep}/v1/free", body)
 
 
 
@@ -707,10 +917,13 @@ def request_plan_key(ep: str, code: str = None, device: str = None,
     if not (code and device):
         lic = _read_json(LICENSE_FILE, {}) or {}
         code = code or lic.get("code")
-        device = device or lic.get("device")
+
+
     device = device or device_id()
-    body = {"device": device,
-            "plan_version": str(plan_enc_key_cached().get("plan_version") or "")}
+    body = device_fingerprint()
+    if device:
+        body["device"] = device
+    body["plan_version"] = str(plan_enc_key_cached().get("plan_version") or "")
     if code:
         body["code"] = code
     try:
@@ -825,7 +1038,8 @@ def sync_plan(code: str = None, device: str = None, timeout=None):
     if not code:
         code = lic.get("code")
 
-    device = device or lic.get("device") or device_id()
+    device = device or device_id()
+    fp_qs = _fp_query(device)
 
 
 
@@ -838,9 +1052,9 @@ def sync_plan(code: str = None, device: str = None, timeout=None):
                 reason = str(fo.get("reason") or fo.get("error") or "")
             return {"ok": False, "free": True, "need_activation": True,
                     "reason": reason or f"免费体验资格校验失败（HTTP {st}）"}
-        query = f"device={quote(device)}&enc=1"
+        query = f"device={quote(device)}&enc=1{fp_qs}"
     else:
-        query = f"code={quote(code)}&device={quote(device)}&enc=1"
+        query = f"code={quote(code)}&device={quote(device)}&enc=1{fp_qs}"
 
     status, obj = _http(f"{ep}/v1/plan?{query}", timeout=timeout)
     if status != 200 or not isinstance(obj, dict):

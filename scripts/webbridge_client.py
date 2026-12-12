@@ -1159,8 +1159,13 @@ def _target_tab_expired(rec):
         for fmt in ("%Y-%m-%d %H:%M:%S",):
             try:
                 dt = datetime.strptime(updated, fmt)
+                now = datetime.now()
+
+
+                if dt.date() != now.date():
+                    return True
                 ttl = int(rec.get("ttl") or _tab_state_ttl())
-                return (datetime.now() - dt).total_seconds() > ttl
+                return (now - dt).total_seconds() > ttl
             except Exception:
                 continue
         return True
@@ -1370,7 +1375,8 @@ def close_extra_zhipin_tabs(keep_tab_id="", session=SESSION, keep_url="",
 
 def ensure_active_tab_ex(session=SESSION, timeout_wait=10, expect_url=None,
                          require_cards=False, cleanup=True, min_cards=1, record_target=True,
-                         target_tab_id=None, ready_timeout=30.0, expect_query=False):
+                         target_tab_id=None, ready_timeout=30.0, expect_query=False,
+                         fresh_tab=False):
 
 
 
@@ -1393,9 +1399,13 @@ def ensure_active_tab_ex(session=SESSION, timeout_wait=10, expect_url=None,
         return False, "", "", "daemon_unreachable: 健康检查异常"
 
     try:
-        expect = expect_url if expect_url is not None else get_target_tab(session)
+        if fresh_tab:
 
-        want_tid = str(target_tab_id or "") or get_target_tab_id(session)
+            expect = ""
+            want_tid = ""
+        else:
+            expect = expect_url if expect_url is not None else get_target_tab(session)
+            want_tid = str(target_tab_id or "") or get_target_tab_id(session)
         tabs = list_zhipin_tabs(session)
 
 
@@ -1587,6 +1597,89 @@ def clean_pid_files():
 
 
 
+
+
+_PROBE_STATE_JS = r"""
+(function(){
+    var out = {ok:false, href:'', doc_title:'', scrollY:0, inner_height:0,
+               scroll_height:0, max_scroll:0, scroll_ratio:0,
+               dom_cards:0, job_ids:[], first_job_id:'', last_job_id:'',
+               has_end_marker:false, is_jobs_page:false, err:''};
+    try {
+        var se = document.scrollingElement || document.documentElement;
+        out.href = String(location.href || '');
+        out.doc_title = String(document.title || '');
+        out.inner_height = window.innerHeight || 0;
+        out.scroll_height = (se && se.scrollHeight) || 0;
+        out.max_scroll = Math.max(0, out.scroll_height - out.inner_height);
+        out.scrollY = Math.round(window.scrollY || window.pageYOffset || 0);
+        out.scroll_ratio = out.max_scroll > 0
+            ? Math.min(1, Math.round((out.scrollY / out.max_scroll) * 1000) / 1000) : 0;
+        out.is_jobs_page = /\/web\/geek\/(jobs|search)/.test(out.href);
+
+        var sels = __SELS__;
+        var raw = Array.prototype.slice.call(document.querySelectorAll(sels.join(',')));
+        var cards = raw.filter(function(el){
+            for (var _k = 0; _k < raw.length; _k++) {
+                var _o = raw[_k];
+                if (_o !== el && _o.contains(el)) return false;
+            }
+            return true;
+        });
+        out.dom_cards = cards.length;
+
+        function jid(el){
+            var a = el.querySelector('a[href*="/job_detail/"]') || el.querySelector('a[href]');
+            if (!a) return '';
+            var m = String(a.getAttribute('href') || '')
+                .match(/job_detail\/([^\/?#]+?)(?:\.html)?(?:[?#]|$)/);
+            return m ? m[1] : '';
+        }
+        var ids = [], seen = {};
+        for (var i = 0; i < cards.length; i++) {
+            var x = jid(cards[i]);
+            if (x && !seen[x]) { seen[x] = 1; ids.push(x); }
+        }
+        out.job_ids = ids;
+        if (ids.length) {
+            out.first_job_id = ids[0];
+            out.last_job_id = ids[ids.length - 1];
+        }
+        try {
+            out.has_end_marker = !!document.querySelector(
+                '.job-list-end,.no-more,.job-list-empty,[class*="end-tip"]');
+        } catch (e2) {}
+        out.ok = true;
+    } catch (e) {
+        out.err = String(e);
+    }
+    return JSON.stringify(out);
+})()
+"""
+
+
+def probe_scroll_metrics(session=SESSION):
+
+
+
+
+
+    try:
+        code = _PROBE_STATE_JS.replace(
+            "__SELS__", json.dumps(_JOB_CARD_CANDIDATES, ensure_ascii=False))
+        raw = evaluate(code, session=session)
+    except Exception as e:
+        return {"ok": False, "err": f"探测调用失败: {e}"}
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            return {"ok": False, "err": f"探测结果非 JSON: {raw[:120]}"}
+    return {"ok": False, "err": "探测无返回"}
 
 
 class SafeInterrupt(BaseException):

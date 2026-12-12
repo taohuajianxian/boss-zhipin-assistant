@@ -1,4 +1,4 @@
-﻿# 执行手册（Agent 必读）
+# 执行手册（Agent 必读）
 
 > 本文件是 `SKILL.md` 的执行细则。凡是运行本 skill，**必须先完整读一遍本文件**，
 > 再按下面步骤执行。`SKILL.md` 只讲「是什么、怎么装、怎么配」，执行口径一律以本文件为准。
@@ -51,10 +51,11 @@ python <SKILL_DIR>/scripts/env_check.py
 | navigate-search | `serial_loop.py --step navigate-search --keyword "词"` | 按关键词搜索导航 |
 | finish | `serial_loop.py --step finish` | 生成投递汇总 HTML（强制） |
 | status | `serial_loop.py --step status` | 查看当前进度 |
+| probe | `serial_loop.py --step probe` | **只读**探测断点现场（不滚动/不刷新/不点击），判定页面处于新开未滚 / 滚到一半 / 已滚满可续投 / 换页换词作废 / 已滚过但本机没数据，并给出下一步命令 |
 | reset-failed | `serial_loop.py --step reset-failed [--include-terminal]` | 归档并清除失败记录（默认只清可重试失败），让这些岗位重新进候选；**先归档、归档写成功才动台账**，归档失败则一条不清并返回失败（重跑即可收敛）；成功记录不动 |
 | ack-risk | `serial_loop.py --step init --ack-risk` | 人工确认风控页/限流已解除，清除停机标记后重新 init |
 
-状态文件（位于 WORK_DIR）：`page_state.json`、`batch_state.json`、`surface_cache.json`、`jd_to_read.json`、`current_jd.json`、`current_jd_<N>.json`、`decision.json`、`stream_progress.json`、`no_new_streak.json`（连续 2 批滚动无新增计数，换词即归零）、`daily_quota.json`（当天临时配额，次日失效）。
+状态文件（位于 WORK_DIR）：`page_state.json`、`batch_state.json`、`surface_cache.json`、`page_window.json`（含 `queue_epoch` 队列代际）、`page_probe.json`（最近一次现场探测结果，由 probe / read / next-batch 写入）、`jd_to_read.json`、`current_jd.json`、`current_jd_<N>.json`、`decision.json`、`stream_progress.json`、`no_new_streak.json`（连续 2 批滚动无新增计数，换词即归零）、`daily_quota.json`（当天临时配额，次日失效）。
 
 授权状态目录默认 `~/.boss_zhipin_deliver/`（可用 `BOSS_LICENSE_DIR` 覆盖）：`license.json`、`plan.json`、`usage.json`、`sync.json`。
 
@@ -114,7 +115,7 @@ python <SKILL_DIR>/scripts/serial_loop.py --step build-queue
 
 - **PASS**：命中画像核心方向（住宿/文旅/OTA/民宿/景区/电商/AI 工具等），优先 read → approve；
 - **REVIEW**：规则无法断言（薪资下限低但上限达标、泛方向岗位、面议薪资、与画像无显性交集），交语义层判断；
-- **REJECT**：硬排除并标记 `skip=true` 占位（餐饮/网咖/棋牌/助理/实习、行业黑名单、中介/匿名/培训机构、低价值岗、薪资上限低于门槛），read 时自动跳过、不消耗读取动作。
+- **REJECT**：硬排除并标记 `skip=true` 占位（餐饮/网咖/助理/实习、行业黑名单、中介/匿名/培训机构、低价值岗、薪资上限低于门槛），read 时自动跳过、不消耗读取动作。
 
 **硬性约束**：
 
@@ -198,31 +199,22 @@ python <SKILL_DIR>/scripts/serial_loop.py --step finish
 生成 `投递汇总.html` 到 WORK_DIR。汇报页是纯静态文件，页面输入框只帮用户拼一句话，**不会真的激活**；真激活必须由 Agent 执行 `entitlement.py --activate`。
 
 
-### 统计口径与回执核实（26.12.03-i 起）
+### 统计口径与成功判定（26.12.03-i 起；26.12.11 修订）
 
 **1. 日目标按「当天」判定，不按累计**
 - 达标只看今天投出去的份数，累计成功只用于展示和查重，不再参与达标判定。
 - 以前拿累计数跟 `daily_target` 比：跨天不归零，累计一超过目标就永久判「已达标」，只能手工把 `daily_target` 改大才能继续投。现在不用改配置，第二天自动重新计数。
 - 升级前的老记录没有投递日期，一律不计入今天，`--step status` 会单独提示「另有 N 条历史成功记录无投递时间戳」，不是漏算。
 
-**2. 会话回执四个状态（只往好的方向走）**
-- 「已确认」：消息列表里找到该公司会话，并看到送达标记；
-- 「弱送达」：找到会话，但没有送达标记；
-- 「无会话」：这一轮核对没在消息列表里找到对应会话（匿名公司名不参与核对）；
-- 「未核验」：还没进过核对流程。
-- 状态只升级不降级：曾经「已确认」的岗位，后面某一轮没比中，也不会被打回「未核验」或「无会话」。旧版本会把已确认的写成未确认，导致台账自相矛盾，已修。
-- 汇总页与 `--step status` 用的是同一套判定，单条明细里也能看到这个状态。
+**2. 投递成功的判定口径（26.12.11 修订）**
+- 判定只有一条：点「立即沟通」→ 出现招呼弹窗 → 点「留在此页」，出现即算成功；判定只看页面当场结果，与消息列表里会话是否已刷出无关。
+- 聊天核对（消息列表侧回执）流程自 26.12.09-b 起不再参与判定，26.12.11 版本已把残留实现一并清理：`已确认 / 弱送达 / 无会话 / 未核验` 四个回执状态、「页面刷新提示」以及「未刷出会话」「幽灵」一类计数与提示全部不再产生，统计与报表只按上面这一条口径出数。
 
-**3. 页面刷新提示**
-- 投递成功的判定只有一条：点「立即沟通」→ 出现招呼弹窗 → 点「留在此页」，出现即算核对过的成功。
-- 消息列表里暂时看不到对应会话时，`--step status` 与 `--step finish` 会报「页面刷新提示 N 份（消息列表暂未刷出 M 份）」。这属于 BOSS 页面刷新延迟，**照常计入成功，不需补投，不计失败**。
-- 历史批次里页面始终没刷出的记录同样只作提示展示，不影响当天达标判定。
-
-**4. 投递当下抓不到回执是常态**
+**3. 投递当下抓不到回执是常态**
 - 点完「留在此页」后按钮文案刷新有延迟，程序会重复确认几轮（默认 6 轮 × 0.8 秒，单次上限 10 轮），需要调整可让 Agent 改配置。
-- 即便如此，真机上仍有部分岗位当场只能确认「已点击」而看不到送达痕迹，这是页面时序决定的，**不是投递失败**。结论以事后 `--step verify-chat` 为准，不要因为当场没抓到就重复投。
+- 即便如此，真机上仍有部分岗位当场只能确认「已点击」而看不到送达痕迹，这是页面时序决定的，**不是投递失败**。投递成功口径只看「立即沟通 → 招呼弹窗 → 留在此页」；消息列表刷没刷出会话，既不影响份数，也不用补投。
 
-**5. 候选缓存**
+**4. 候选缓存**
 - `surface_cache.json` 追加时按 `jobId` 去重（同一岗位保留最新一条），并只保留最近 1200 条（环境变量 `SURFACE_CACHE_MAX` 可覆盖），不会越跑越大。
 
 ---

@@ -696,6 +696,23 @@ def get_state():
     return dict(_state)
 
 
+def clear_exhausted(reason=""):
+
+
+
+
+    _load_state()
+    if not _state.get("exhausted"):
+        return False
+    _old = _state.get("exhaust_reason") or ""
+    _state["exhausted"] = False
+    _state["exhaust_reason"] = ""
+    _state["exhaust_cleared_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    _state["exhaust_cleared_note"] = f"现场探测撤销旧标记: {reason or '-'}（原: {_old or '-'}）"
+    _save_state()
+    return True
+
+
 def reset_state():
 
     _state.update({

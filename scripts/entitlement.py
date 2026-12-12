@@ -202,8 +202,12 @@ def status_snapshot(start_free: bool = False) -> dict:
     expiry = license_data.get("expires_at")
     if license_data.get("code"):
 
+
+
+
+
         owner = license_data.get("device")
-        if owner and owner != snap["device"]:
+        if owner and owner != snap["device"] and owner != cc.legacy_device():
             snap.update({
                 "allowed": False, "mode": "wrong_device",
                 "title": "授权文件不属于这台电脑",

@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 
 
 
@@ -190,18 +190,13 @@ def check_delivery_target(progress_file=None, quiet=False):
         tgt = globals().get("DAILY_TARGET", 20)
     today_count = None
     cumulative = None
-    ghost = 0
-    unrefreshed = 0
     try:
         from scripts import stats_core
         _st = stats_core.compute()
         _tj = _st.get("today") or {}
 
 
-
         today_count = int(_tj.get("success") or 0)
-        unrefreshed = int(_tj.get("unrefreshed") or 0)
-        ghost = int(_tj.get("ghost") or 0)
         cumulative = int((_st.get("cumulative") or {}).get("success") or 0)
     except Exception:
         today_count = None
@@ -224,17 +219,11 @@ def check_delivery_target(progress_file=None, quiet=False):
         "cumulative": cumulative,
         "target": tgt,
         "remaining": remaining,
-        "ghost": ghost,
-        "unrefreshed": unrefreshed,
     }
 
     if not quiet:
         print(f"[目标] 今日已投递 {today_count}/{tgt}（累计 {cumulative}）" +
               (" ★ 今日已达标！" if target_met else f" (今日还差 {remaining})"))
-    if ghost and not quiet:
-        print(f"[目标] 提示：{ghost} 份消息列表暂未刷出会话（BOSS 页面刷新延迟，不计失败、不需补投）")
-    if unrefreshed and not quiet:
-        print(f"[目标] 提示：{unrefreshed} 份消息列表暂未刷出会话（BOSS 页面刷新延迟，按成功计入）")
 
     return result
 
@@ -838,8 +827,10 @@ def deliver_inplace(job_id, job_info=None):
     greet_verified = bool(greet_ev.get('matched'))
     _ev_scope = str(greet_ev.get('scope') or '')
     _scope_txt = '弹窗' if _ev_scope == 'dialog' else ('全页' if _ev_scope == 'page' else '')
+
+
     greet_tag = f"证据:{greet_ev['kind']}" if greet_verified else (
-        f"弱证据:{greet_ev['kind']}" if greet_ev.get('kind') else '无弹窗证据')
+        f"弱证据:{greet_ev['kind']}" if greet_ev.get('kind') else '未抓到回执文本')
     if greet_ev.get('kind') and _scope_txt:
         greet_tag += f"({_scope_txt})"
     if greet_ev.get('snippet'):
@@ -912,8 +903,10 @@ def deliver_inplace(job_id, job_info=None):
 
 
 
+
     if stayed_on_page:
-        return 'success', f'投递成功(留在此页已点击,招呼弹窗可能自动发送|{greet_tag})'
+        _stay_tail = '' if greet_tag == '未抓到回执文本' else f'|{greet_tag}'
+        return 'success', f'投递成功(留在此页已点击，确认弹窗已出现，未抓到发送回执文本{_stay_tail})'
 
     return 'unknown', f'未确认成功: popup={popup}, stay={stay_result}, btn={btn_text[:20]}, greet={greet_tag}'
 

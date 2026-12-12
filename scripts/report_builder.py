@@ -150,22 +150,14 @@ def build_report(progress_file="stream_progress.json", output_path="投递汇总
 
     if _stats:
         _today = _stats.get("today") or {}
-        _ep = _stats.get("evidence_pending") or {}
         _parts = []
         if _today.get("date"):
 
 
             _eff = _today.get("success_effective", _today.get("success", 0))
-            _ghost = int(_today.get("ghost") or 0)
-            _line = f"{_today['date']} 当天有效投递 {_eff} 份"
-            if _ghost:
-                _line += f"（另有 {_ghost} 份核验无会话未计入）"
-            _parts.append(_line)
+            _parts.append(f"{_today['date']} 当天有效投递 {_eff} 份")
         if _today.get("undated_success"):
             _parts.append(f"另有 {_today['undated_success']} 条历史记录无投递时间戳（不计入当天）")
-        if _ep.get("pending_success"):
-            _parts.append(f"页面刷新提示 {_ep.get('pending_success', 0)} 份"
-                          f"（消息列表暂未刷出 {_ep.get('pending_open', 0)} 份）")
         today_note = " · ".join(_parts)
 
 
@@ -276,24 +268,12 @@ tr:hover td {{ background: #fafafa; }}
       <span id="f-count" class="note"></span>
     </div>
     <table id="t-delivered">
-      <thead><tr><th>#</th><th>Job ID</th><th>岗位名称</th><th>公司</th><th>薪资</th><th>行业</th><th>投递时间</th><th>证据</th><th>佐证</th></tr></thead>
+      <thead><tr><th>#</th><th>Job ID</th><th>岗位名称</th><th>公司</th><th>薪资</th><th>行业</th><th>投递时间</th><th>证据</th></tr></thead>
       <tbody>
 """
 
 
-        _STATE_LABEL = {"verified": "已确认", "weak": "弱送达",
-                        "missing": "无会话", "unverified": "未核验"}
-        _STATE_CLASS = {"verified": "tag", "weak": "tag weak",
-                        "missing": "tag missing", "unverified": "tag none"}
         for i, job in enumerate(delivered, 1):
-            _st = "unverified"
-            try:
-                from scripts import stats_core as _sc_row
-                _st = _sc_row.derive_chat_state(job)
-            except Exception:
-                _st = job.get("chat_state") or "unverified"
-            _label = _STATE_LABEL.get(_st, "未核验")
-            _cls = _STATE_CLASS.get(_st, "tag none")
             _dt_raw = job.get("delivered_at") or ""
             _dt = _dt_raw[:16]
             _jid = str(job.get("jobId") or job.get("job_id") or job.get("id") or "")
@@ -308,7 +288,7 @@ tr:hover td {{ background: #fafafa; }}
                      f'<td>{_esc(job.get("industry",""))}</td>'
                      f'<td>{_esc(_dt) or "-"}</td>'
                      f'<td><span class="{_ev_cls}">{_esc(_ev)}</span></td>'
-                     f'<td><span class="{_cls}">{_label}</span></td></tr>\n')
+                     f'</tr>\n')
         html += """    </tbody>
   </table>
   <script>

@@ -64,7 +64,13 @@ def _pid_alive(pid):
         try:
             os.kill(pid, 0)
             return True
-        except OSError:
+        except PermissionError:
+
+            return True
+        except (OSError, OverflowError):
+
+
+
             return False
     import ctypes
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -83,14 +89,82 @@ def _pid_alive(pid):
         k32.CloseHandle(handle)
 
 
+def _clock_ticks():
+
+    try:
+        return int(os.sysconf("SC_CLK_TCK"))
+    except (ValueError, OSError, AttributeError):
+        return 100
+
+
+def _parse_proc_starttime(stat_line):
+
+
+
+
+
+
+    rparen = stat_line.rfind(")")
+    if rparen < 0:
+        return None
+    rest = stat_line[rparen + 1:].split()
+    if len(rest) < 20:
+        return None
+    try:
+        return int(rest[19])
+    except ValueError:
+        return None
+
+
+def _proc_start_epoch_posix(pid):
+
+
+
+
+    try:
+        if not os.path.exists("/proc/stat"):
+            return None
+        with open("/proc/{0}/stat".format(pid), "r", encoding="ascii", errors="ignore") as f:
+            ticks = _parse_proc_starttime(f.read())
+    except OSError:
+        return None
+    if ticks is None:
+        return None
+    btime = None
+    try:
+        with open("/proc/stat", "r", encoding="ascii", errors="ignore") as f:
+            for ln in f:
+                if ln.startswith("btime "):
+                    btime = float(ln.split()[1])
+                    break
+    except (OSError, ValueError, IndexError):
+        return None
+    if btime is None:
+        return None
+    try:
+        clk = float(_clock_ticks())
+    except (TypeError, ValueError):
+        clk = 100.0
+    if clk <= 0:
+        clk = 100.0
+    return btime + ticks / clk
+
+
 def _proc_start_epoch(pid):
+
+
+
+
+
 
     try:
         pid = int(pid)
     except (TypeError, ValueError):
         return None
-    if pid <= 0 or os.name != "nt":
+    if pid <= 0:
         return None
+    if os.name != "nt":
+        return _proc_start_epoch_posix(int(pid))
     import ctypes
     from ctypes import wintypes
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
