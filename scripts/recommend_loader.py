@@ -166,13 +166,11 @@ def navigate_to_recommend(city_code=_PROFILE_CITY):
         return False
     print(f"[导航] {url} → tab={tab_id} {land[:90]}")
 
-    card_count = _count_cards()
+    card_count = _count_unique_cards()
     if card_count == 0:
-        print("[警告] 推荐页无岗位卡片，可能页面未渲染完成")
+        print("[警告] 推荐页无岗位卡片（提取为空或失败），可能页面未渲染完成")
         time.sleep(3)
-        card_count = _count_cards()
-
-    print(f"[导航] 推荐页已加载，初始卡片数: {card_count}")
+        card_count = _count_unique_cards()
     _state["total_cards"] = card_count
     _save_state()
     return card_count > 0
@@ -193,6 +191,18 @@ def _count_cards():
         return 0
 
 
+def _count_unique_cards():
+    """推荐池容量按 jobId 去重累计；提取失败或为空按 0 计，不回灌原始卡片数"""
+    try:
+        from scripts.webbridge_client import extract_jobs as _ej
+        _jobs = _ej() or []
+        if _jobs:
+            return len(_jobs)
+    except Exception:
+        pass
+    return 0
+
+
 def _force_load_pool(max_rounds=8):
 
     gained = 0
@@ -203,7 +213,7 @@ def _force_load_pool(max_rounds=8):
         scroll_page()
         _state["total_scrolls"] += 1
         time.sleep(2.0)
-        cur = _count_cards()
+        cur = _count_unique_cards()
         delta = cur - _state["total_cards"]
         if delta > 0:
             print(f"[分批] 强化加载第{i + 1}轮: 卡片{cur} (新增{delta})，继续逼近池容量")
@@ -509,7 +519,7 @@ def scroll_next_batch(cache_file="surface_cache.json"):
                 batch_scrolls = 0
                 from_index = _state["total_extracted"] - _page_base
                 continue
-            _cur_marker = _count_cards()
+            _cur_marker = _count_unique_cards()
             if _cur_marker > _state["total_cards"]:
                 _state["total_cards"] = _cur_marker
             if int(_state["total_cards"] or 0) < _pool_target():
@@ -547,7 +557,7 @@ def scroll_next_batch(cache_file="surface_cache.json"):
 
         if batch_scrolls % 2 == 0:
             time.sleep(RENDER_WAIT)
-            current_cards = _count_cards()
+            current_cards = _count_unique_cards()
             new_since_scroll = current_cards - _state["total_cards"]
 
             if new_since_scroll > 0:
@@ -697,10 +707,10 @@ def get_state():
 
 
 def clear_exhausted(reason=""):
+    """只撤销"页面已穷尽"标记，保留累计计数。
 
-
-
-
+    用于断点续投现场探测发现 exhausted 只是过期快照（页面实际未到底/已换页）时。
+    """
     _load_state()
     if not _state.get("exhausted"):
         return False

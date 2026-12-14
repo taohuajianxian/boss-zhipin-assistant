@@ -76,6 +76,24 @@ from scripts import decision_schema
 JD_TO_READ = os.path.join(WORK_DIR, "jd_to_read.json")
 CURRENT_JD = os.path.join(WORK_DIR, "current_jd.json")
 DECISION_FILE = os.path.join(WORK_DIR, "decision.json")
+# 决策按索引分文件 decisions/decision_<N>.json，杜绝单文件覆盖导致投错岗位
+DECISION_DIR = os.path.join(WORK_DIR, "decisions")
+
+
+def _decision_path(index):
+    """按索引返回决策文件路径（决策与索引绑定，防批量写覆盖）"""
+    return os.path.join(DECISION_DIR, "decision_{0}.json".format(index))
+
+
+def _dump_decision(index, data):
+    """按索引落盘决策，并同步 decision.json 兼容镜像（老读取方不受影响）"""
+    if isinstance(index, int) and index > 0:
+        try:
+            os.makedirs(DECISION_DIR, exist_ok=True)
+            atomic_dump_json(_decision_path(index), data, indent=2)
+        except Exception:
+            pass
+    atomic_dump_json(DECISION_FILE, data, indent=2)
 
 
 LAST_DECISION_FILE = os.path.join(WORK_DIR, "decision_last.json")
@@ -89,7 +107,7 @@ PAGE_PROBE = os.path.join(WORK_DIR, "page_probe.json")
 PROBE_TOP_FRESH = 600
 PROBE_FRESH_RATIO = 0.05
 PROBE_READY_RATIO = 0.85
-
+# 页面已滚过这个比例、本机却没采到对应数据 → 继续往下滚也补不满，只能人工重置
 PROBE_DEEP_RATIO = 0.50
 PROBE_READY_TOP = 1500
 PROBE_OVERLAP_OK = 0.70
@@ -166,11 +184,19 @@ def _archive_decision():
         pass
 
 
-def _clear_decision_file():
+def _clear_decision_file(index=None):
+    """清决策槽：只清当前索引的 decision_<N>.json 与 decision.json 兼容镜像。
 
+    不得遍历 decisions/ 全清——批量预写场景下，后续预写决策会被误抹，
+    导致下一条读不到决策（实测 decision_1 清理后 decision_2 也变 null）。
+    """
     _archive_decision()
     if os.path.exists(DECISION_FILE):
         _safe_clear(DECISION_FILE)
+    if isinstance(index, int) and index > 0:
+        _p = _decision_path(index)
+        if os.path.exists(_p):
+            _safe_clear(_p)
 
 
 def _prefer_full_company(surface_company, jd_data):
@@ -353,8 +379,8 @@ def _classify_evidence(detail):
 
     if '留在此页已点击' in _d:
         return 'strong'
-
-
+    # 26.12.10-a：deliver_engine 的「发送招呼+留在此页」分支同为强证据（点了留在此页就说明
+    # 确认弹窗已出现、招呼已发出），此前未纳入判定，会把这批真实成功记成 none。
     if '发送招呼+留在此页' in _d:
         return 'strong'
     if '弱证据' in _d:
@@ -365,7 +391,7 @@ def _classify_evidence(detail):
         return 'strong'
     if '(全页)' in _d:
         return 'weak'
-
+    # 26.12.10-a：兜底词改为「未抓到回执文本」；旧词保留，历史台账条目仍按原口径复算。
     if '无弹窗证据' in _d or '未抓到回执文本' in _d:
         return 'none'
     return 'none'
@@ -1716,7 +1742,7 @@ def _jobid_overlap(live_ids, window_ids):
 
 
 def _probe_tab_readonly():
-
+    """只读 tab 校验：不切页、不清理、不自愈。"""
     try:
         target = get_target_tab(SESSION)
     except Exception:
@@ -1737,17 +1763,17 @@ def _probe_tab_readonly():
 
 
 def probe_page_state(quiet=False, persist=True):
+    """现场只读探测页面处于断点续投的哪一种状态。
 
+    verdict 取值：
+      FRESH     新开/刷新后的页面，未滚动或刚滚动一点 → 必须重滚 450
+      PARTIAL   已滚到一半，与旧窗口仍有交集 → 继续滚补满，不重建队列
+      READY     已滚满且与旧队列同代同页 → 直接 read 续投断点
+      MOVED     换页/换词/重排严重 → 旧队列作废，重滚 450
+      HALT_*    现场不可用（tab 漂移 / 不在岗位页 / 无卡片 / 探测失败）→ 停机
 
-
-
-
-
-
-
-
-
-
+    本函数只读，不滚动、不刷新、不点击。
+    """
     from scripts.webbridge_client import probe_scroll_metrics as _psm
 
     live = _psm() or {}
@@ -1862,8 +1888,8 @@ def probe_page_state(quiet=False, persist=True):
         win_type = str(window.get("page_type") or "")
         win_kw = str(window.get("keyword") or "")
         _at_top = (scroll_y < PROBE_TOP_FRESH) or (ratio <= PROBE_FRESH_RATIO)
-
-
+        # 本机窗口是否仍被现场 DOM 完整覆盖（450 张卡都还在页面里，一张没丢）。
+        # 页面被刷新/重排后，live 只会剩十几张新卡，覆盖率会掉到接近 0。
         _win_ids_set = {str(x) for x in window_ids if x}
         _live_ids_set = {str(x) for x in live_ids if x}
         if _win_ids_set:
@@ -1993,7 +2019,7 @@ def _print_probe_block(p):
 
 
 def _probe_gate(step_name, strict=False, quiet=False, persist=True):
-
+    """步骤前的现场门禁：只有明显不该继续的现场才拦下。返回 (ok, probe)。"""
     try:
         p = probe_page_state(quiet=quiet, persist=persist)
     except Exception as e:
@@ -2013,7 +2039,7 @@ def _probe_gate(step_name, strict=False, quiet=False, persist=True):
 
 
 def step_probe():
-
+    """--step probe：只读探测断点现场，不改页面、不改队列。"""
     print("[探测] 断点续投现场探测（只读：不滚动、不刷新、不点击）")
     if not health_check():
         print("ERROR: WebBridge 不可达")
@@ -2088,7 +2114,7 @@ def _window_matches_page(window):
 
 
 def _queue_epoch_new():
-
+    """生成队列代际号：页面每次重建(重置/重新滚动/换词)都会换一代。"""
     try:
         import uuid
         return time.strftime("%Y%m%d%H%M%S") + "-" + uuid.uuid4().hex[:8]
@@ -2116,7 +2142,7 @@ def _window_save(win):
 
 
 def stamp_queue_epoch(epoch=None, note=""):
-
+    """为当前页面窗口登记队列代际；build-queue 用它确认队列与页面同代。"""
     win = _window_load()
     if not win or not win.get("jobs"):
         return ""
@@ -2139,7 +2165,7 @@ def stamp_queue_epoch(epoch=None, note=""):
 
 
 def invalidate_queue(reason):
-
+    """页面被重置/重排后作废旧队列：旧索引对不上新页面，禁止继续 read。"""
     win = _window_load()
     if win:
         win["queue_stale"] = True
@@ -2157,7 +2183,7 @@ def invalidate_queue(reason):
 
 
 def _queue_epoch_ok(auto_invalidate=True):
-
+    """read/decide 前的队列代际门禁：队列与页面必须同代，且页面内容未变。"""
     win = _window_load()
     if not win or not win.get("jobs"):
         return True, ""
@@ -2449,7 +2475,7 @@ def _refresh_window_after_deliver():
 
 
 def _active_tab_id(session=SESSION):
-
+    """取当前活动标签页的 tabId（用于投递后重绑台账）。"""
     try:
         from scripts.webbridge_client import list_zhipin_tabs, _tab_url, _tab_id
         cur = current_url(session) or ""
@@ -2464,11 +2490,11 @@ def _active_tab_id(session=SESSION):
 
 
 def _settle_after_deliver(status="", detail=""):
+    """投递动作一结束就归位：焦点强制切回推荐页、清掉聊天页、重绑 tabId。
 
-
-
-
-
+    不再等下一次 read 才兜底；页面若被重置(卡片数骤降)，顺手作废旧队列，
+    避免队列索引与页面卡片错位导致下一轮读错/投错岗位。
+    """
     target = get_target_tab()
     if not target:
         return True
@@ -2562,13 +2588,13 @@ def align_queue_index(jobs, index):
 
 
 def _write_auto_skip_current_jd(index, job, kind, reason):
+    """规则层直接排除（重复投递 / 规则拦截 / 失联）时，为该条落一份占位快照。
 
-
-
-
-
-
-
+    这些分支没有真正打开详情页读 JD，但批量读（step_read_many）靠
+    current_jd_<N>.json 判断「第 N 条到底读到了什么」。不落占位时，批量读
+    会回读到上一条残留的全局 current_jd.json，jobId 对不上就误报
+    「未取到有效 JD（页面漂移/残留）」并中断后续读取——纯粹虚惊。
+    """
     job = job or {}
     _payload = {
         'index': index,
@@ -2640,8 +2666,8 @@ def step_read(index):
     if _align_note:
         print(f"[对齐] {_align_note}")
     if not _align_ok:
-        atomic_dump_json(DECISION_FILE, {'decision': 'REJECT', 'reason': '岗位已不在当前页面（漂移失联），跳过不猜测',
-                       'auto_reject': {'kind': 'drift', 'reason': '岗位已不在当前页面（漂移失联），跳过不猜测'}}, indent=2)
+        _dump_decision(index, {'decision': 'REJECT', 'reason': '岗位已不在当前页面（漂移失联），跳过不猜测',
+                       'auto_reject': {'kind': 'drift', 'reason': '岗位已不在当前页面（漂移失联），跳过不猜测'}})
         _pg = load_serial_progress()
         _pg['current_index'] = index
         _pg['total'] = len(jobs)
@@ -2672,8 +2698,8 @@ def step_read(index):
 
     if jid and jid in _delivered_ids():
         print(f"[串行] 已投递过，跳过重复投递: {title} | {company}")
-        atomic_dump_json(DECISION_FILE, {'decision': 'REJECT', 'reason': '重复投递拦截: 该 jobId 已在累计台账中投递成功',
-                       'auto_reject': {'kind': 'dup', 'reason': '重复投递拦截: 该 jobId 已在累计台账中投递成功'}}, indent=2)
+        _dump_decision(index, {'decision': 'REJECT', 'reason': '重复投递拦截: 该 jobId 已在累计台账中投递成功',
+                       'auto_reject': {'kind': 'dup', 'reason': '重复投递拦截: 该 jobId 已在累计台账中投递成功'}})
         _pg = load_serial_progress()
         _pg['current_index'] = index
         _pg['total'] = len(jobs)
@@ -2689,8 +2715,8 @@ def step_read(index):
         _why = job.get('rule_reason') or '规则层硬排除'
         print(f"[串行] 规则排除，跳过读取: {title} | {company}")
         print(f"[串行] 排除理由: {_why}")
-        atomic_dump_json(DECISION_FILE, {'decision': 'REJECT', 'reason': f'规则排除: {_why}',
-                       'auto_reject': {'kind': 'rule_skip', 'reason': f'规则排除: {_why}'}}, indent=2)
+        _dump_decision(index, {'decision': 'REJECT', 'reason': f'规则排除: {_why}',
+                       'auto_reject': {'kind': 'rule_skip', 'reason': f'规则排除: {_why}'}})
         _pg = load_serial_progress()
         _pg['current_index'] = index
         _pg['total'] = len(jobs)
@@ -3053,7 +3079,7 @@ def _guard_decision(decision, reason):
     return True, ""
 
 
-def step_write_decision(decision, reason='', sub_json='', evidence_json='', sub_file='', evidence_file='', allow_incomplete=False):
+def step_write_decision(decision, reason='', sub_json='', evidence_json='', sub_file='', evidence_file='', allow_incomplete=False, index=None):
 
 
 
@@ -3184,8 +3210,17 @@ def step_write_decision(decision, reason='', sub_json='', evidence_json='', sub_
         print(f"[决策] WARN 证据预检异常(不影响写入判定): {_e}")
 
 
-    atomic_dump_json(DECISION_FILE, data, indent=2)
-    print(f"[决策] ✓ decision.json 已覆写: {decision}")
+    if index is None:
+        try:
+            index = int(load_serial_progress().get("current_index") or 0)
+        except Exception:
+            index = 0
+    _dump_decision(index, data)
+    if isinstance(index, int) and index > 0:
+        print(f"[决策] ✓ 决策已落盘 → decisions/decision_{index}.json（decision.json 保留兼容镜像）: {decision}")
+        print(f"[决策] · 投递前请核对 decisions/decision_{index}.json 的 jobId 与本条 JD 一致")
+    else:
+        print(f"[决策] ✓ decision.json 已写入: {decision}")
     if reason:
         print(f"[决策] 理由: {reason}")
 
@@ -3220,7 +3255,7 @@ def _jd_evidence_block(index):
         _per_path = os.path.join(WORK_DIR, "current_jd_{0}.json".format(index))
         if os.path.exists(_per_path):
             _per = atomic_load_json(_per_path, default={}, label="current_jd_n") or {}
-
+            # 26.12.10-c：规则层排除的占位快照本来就没有 JD，不能当错位拦下来
             if _per.get("auto_skip"):
                 return ""
             _per_jid = str(_per.get("jobId", "") or "")
@@ -3264,9 +3299,10 @@ def step_decide(index):
         print("[串行] ★ 队列与页面已不同代, 索引会错位, 为避免投错岗位本次不执行任何决策")
         return False
 
-    if not os.path.exists(DECISION_FILE):
-        print(f"ERROR: {DECISION_FILE} 不存在，AI尚未做决策")
-        print(f"★ AI请先阅读 current_jd.json，然后写入 decision.json")
+    _dpath = _decision_path(index) if isinstance(index, int) and index > 0 else None
+    if not (_dpath and os.path.exists(_dpath)) and not os.path.exists(DECISION_FILE):
+        print("ERROR: 决策不存在，AI尚未做决策")
+        print("★ AI请先 read --index N 阅读本条 JD，再 write-decision --index N 落决策")
         return False
 
 
@@ -3284,8 +3320,8 @@ def step_decide(index):
                 _tgt_jid = str((_tgt_jobs[index - 1] or {}).get("jobId", "") or "")
         except Exception:
             _tgt_jid = ""
-
-
+        # 26.12.10-c：批量读之后全局 current_jd.json 只留最后一条，用它对每条做核对
+        # 必然错位，纯噪音。这里先认本条专属快照 current_jd_<N>.json。
         _per_snap = {}
         try:
             _per_path = os.path.join(WORK_DIR, "current_jd_{0}.json".format(index))
@@ -3301,7 +3337,7 @@ def step_decide(index):
         if _per_ok and not (_per_snap.get("auto_skip")):
             _cur_jd_check, _cur_jd_index, _cur_jd_jid = _per_snap, index, _per_jid
         elif _per_ok and _per_snap.get("auto_skip"):
-            pass
+            pass  # 规则层已排除，无需再核对 JD，直接静默
         elif not _cur_jd_check:
             print("[串行] ⚠ JD 读取核对: current_jd.json 不存在或为空，本条未读 JD")
             print(f"[串行] · 若本条需语义判定，请先 read --index {index}，否则规则层结论可能不准")
@@ -3314,7 +3350,10 @@ def step_decide(index):
 
 
 
-    decision_data = atomic_load_json(DECISION_FILE, default={}, label="decision")
+    if _dpath and os.path.exists(_dpath):
+        decision_data = atomic_load_json(_dpath, default={}, label="decision_n") or {}
+    else:
+        decision_data = atomic_load_json(DECISION_FILE, default={}, label="decision")
     if not isinstance(decision_data, dict):
         decision_data = {}
 
@@ -3422,7 +3461,7 @@ def step_decide(index):
 
                 decision_data.setdefault('original_decision', orig_dec)
                 decision_data.setdefault('original_reason', orig_rea)
-                atomic_dump_json(DECISION_FILE, decision_data, indent=2)
+                _dump_decision(index, decision_data)
                 print("[串行] ⚠ APPROVE 被取证门强制改判 REJECT（已保留 original_decision/original_reason）")
         elif _gate.get('evidence_ok') is True and _gate.get('mode') != 'off':
 
@@ -3463,7 +3502,7 @@ def step_decide(index):
         decision_data.setdefault('original_reason', str(decision_data.get('reason', '') or ''))
         decision_data['decision'] = decision
         decision_data['reason'] = reason
-        atomic_dump_json(DECISION_FILE, decision_data, indent=2)
+        _dump_decision(index, decision_data)
 
 
     if decision == 'APPROVE':
@@ -3477,7 +3516,7 @@ def step_decide(index):
             decision_data.setdefault('original_reason', str(decision_data.get('reason', '') or ''))
             decision_data['decision'] = decision
             decision_data['reason'] = reason
-            atomic_dump_json(DECISION_FILE, decision_data, indent=2)
+            _dump_decision(index, decision_data)
 
     result_entry = {
         'index': index,
@@ -3615,7 +3654,7 @@ def step_decide(index):
         pm.save()
 
 
-
+        # 投递动作一结束就归位（已记账后执行，避免重复投递）：切回推荐页 + 清聊天页 + 重绑 tabId
         try:
             _settled = _settle_after_deliver(status, detail)
         except Exception as _sd_err:
@@ -3745,8 +3784,7 @@ def step_decide(index):
     save_serial_progress(progress)
 
 
-    if os.path.exists(DECISION_FILE):
-        _clear_decision_file()
+    _clear_decision_file(index)
 
     print(f"[串行] ✓ 第{index}条处理完成")
 
@@ -4004,7 +4042,7 @@ def step_finish():
                 _txt = "投递目标达成"
             print(f"停止原因: {_txt}")
         else:
-
+            # 26.12.10-a：兜底分支不再写死「页面穷尽」结论，按现场真实状态如实描述
             try:
                 _live_t = check_delivery_target(PROGRESS_FILE, quiet=True)
                 _tc = _live_t.get('today_count', 0)
@@ -4176,8 +4214,8 @@ def step_status():
 
     print(f"│")
     print(f"├─ 内层循环 (岗位级) ──────────────────────")
-
-
+    # 26.12.10-c：这里过去把「队列总条数」写成「N条待处理」，看着像计数不递减。
+    # 现在分开报：队列总条 / 真待处理 / 已处理，并单列规则排除，避免误判成 bug。
     _done_set = set()
     for _x in (processed or []):
         try:
@@ -4612,7 +4650,8 @@ def main():
             if not step_write_decision(args.decision, args.reason,
                                        getattr(args, 'sub_json', ''), getattr(args, 'evidence_json', ''),
                                        getattr(args, 'sub_file', ''), getattr(args, 'evidence_file', ''),
-                                       getattr(args, 'allow_incomplete', False)):
+                                       getattr(args, 'allow_incomplete', False),
+                                       index=getattr(args, 'index', None)):
 
 
                 sys.exit(1)

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-
+"""decision.json 结构化校验与证据核对。"""
 
 
 
@@ -412,7 +412,7 @@ def validate(decision_data, jd_text, mode=None, audit_dir=None, job_id="", job_m
         "job_company": job_meta.get("company", ""),
     }
     if audit_dir:
-        audit_write(audit_dir, job_id, decision, report)
+        audit_write(audit_dir, job_id, decision, report, mode=mode)
     return report
 
 
@@ -518,13 +518,13 @@ def audit_rule_decision(audit_dir, job_id, decision, reason, kind="rule_skip", j
     return audit_write(audit_dir, job_id, decision, report)
 
 
-def audit_write(audit_dir, job_id, decision, report):
+def audit_write(audit_dir, job_id, decision, report, mode=None):
 
 
 
 
 
-    if gate_mode() == "off":
+    if gate_mode(mode) == "off":
         return None
     try:
         if not os.path.isdir(audit_dir):

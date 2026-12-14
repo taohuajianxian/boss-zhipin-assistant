@@ -2,11 +2,11 @@
 name: boss-zhipin-deliver
 slug: boss-zhipin-assistant
 displayName: BOSS直聘自动化投递
-version: "26.12.11-e"
+version: "26.12.12-c"
 description: BOSS直聘自动化投递技能。在已登录的 Chrome 上接管职位搜索与推荐页，按你填写的求职方向、城市、薪资下限与岗位画像逐条读取 JD 并做语义判断，符合的自动投递并跟踪结果，结束时生成 HTML 投递汇总。浏览器操作依赖 Kimi WebBridge（端口 10086），全程固定在本会话独立标签页（按标签页 ID 绑定、读 JD 与每次投递前校验落点、多余 BOSS 标签页自动清理），不抢占你正在看的页面。
 summary: BOSS直聘自动化投递：在你已登录的 Chrome 上按求职方向、城市、薪资下限与岗位画像逐条读取 JD 做语义判断，符合的自动投递并跟踪结果，结束时生成 HTML 投递汇总。全程固定独立标签页并校验落点，不抢占你正在看的页面。
 metadata:
-version: "26.12.11-e"
+version: "26.12.12-c"
 ---
 
 # BOSS直聘自动化投递 Skill
@@ -119,6 +119,33 @@ python scripts/serial_loop.py --step reset-failed  # 清掉可重试失败，让
 | 4 | `decide` 正常决策仍写记录 | 期望正常决策恰好写一行记录；同样被门禁输出抢先进占而断言失败 | 同上 |
 
 根因与修复：这些用例在开发机技能根原样目录里跑，现场遗留的 `page_window.json` / `serial_progress.json` 被判定为「队列与页面不同代」，`decide` 入口先被队列门禁拦截。同版本代码换干净工作目录即全过（实测仅这两个文件 45/45），证明是环境串扰不是代码缺陷。26.12.11-b 起 `tests/conftest.py` 在收集阶段把 `BOSS_WORK_DIR` 强制指向 pytest `basetemp` 下的空目录，任何人在任何解包目录跑测试都与本机同条件。26.12.09-b 轮的其余 3 条（`test_json_read_robustness.py` 损坏决策文件子用例）同根因，同修复，一并稳定通过。
+
+### 审核阻塞项整改：版本对齐、门禁口径恢复、决策清理与池计数收紧（26.12.12-b）
+
+- **版本号对齐**：SKILL.md 版本升为 26.12.12-b，与包名一致（上一版包名升了、文档没升）。
+- **自动取证默认恢复 off**：`rules.json` 的 `gate_mode_default` 改回 `off`，与 26.12.11-e 分发包一致。
+- **`dist/plan.json` 恢复占位说明**（274 字节）：随包不带适配数据、首次联网同步的口径不变；分发包按形态重打包；语义变化实为 4 个 .py：serial_loop / recommend_loader / webbridge_client / decision_schema（rules.json / SKILL.md / 手册同步更新）；其余 20 个无语义变化的 .py 在 26.12.12-c 恢复 26.12.11-e 分发包字节，不整包漂移。
+- **决策清理修复**：`_clear_decision_file(index)` 只清当前索引槽（`decisions/decision_<N>.json` 与 `decision.json` 镜像），不再遍历 `decisions/`；批量预写场景下后续预写决策不会被抹。补用例：预写两条、decide 第一条后第二条仍可读。
+- **池计数收紧**：`_count_unique_cards()` 提取为空或异常按 0 计，明确降级口径、不回灌原始卡片数；底部标记路径改用唯一计数。补重复卡、提取失败、底部标记三条用例。
+- **随包附 tests 包**：tests/ + tools/ + scripts/rules.json + user_profile.json + README-测试物料.md，README 含可复现运行记录。
+
+验证：源码树全量回归 699 passed（0 失败，含 26.12.12-a 基线全部用例；离线口径 696 passed + 3 skipped）。
+
+### 打包形态整改：主包回到 26.12.11-e 文件集、漂移声明改对（26.12.12-c）
+
+- **主包回 33 个文件**：26.12.12-b 误将工程树整包打进分发包（新增 `dist/plan_manifest.md`、`references/` 7 份工程侧文档、`scripts/cloud_config.local.json` 共 9 个未声明内部文件）；26.12.12-c 按 26.12.11-e 文件集重打，9 个文件全部移出（工程侧文档仍留工程树，不随分发包下发）。
+- **漂移声明改对**：语义变化文件列全 4 个（见上节）；其余 20 个 .py 恢复 e 版字节，分发包与工程树不再整包漂移。
+- **验证数字填实**：在线 699 passed；离线口径 696 passed + 3 skipped（e2e 实测，见物料包 README 运行记录）。
+
+### 三个真投暴露缺陷修复：决策按索引分文件、池容量按 jobId 去重、WebBridge 掉线自愈（26.12.12-a）
+
+- **决策不再写单文件**：`write-decision` 新增 `--index N`（不传则回退进度文件当前索引），决策按索引落盘 `decisions/decision_<N>.json`，`decision.json` 仅保留兼容镜像；`decide` 按索引优先读。修复"批量多躺一条时，决策文件被下一条覆盖、投错岗位"（源码历史引入后无人察觉，此前三版真投闸门均按流水线线性跑，未暴露）。
+- **决策清理只清当前索引槽**：`decide` 完成时清理只清 `decisions/decision_<N>.json` 与 `decision.json` 兼容镜像，不遍历 `decisions/`（26.12.12-b 修正，详见下节）。
+- **推荐池容量按唯一岗位数**：`recommend_loader` 三处计数（导航/强化加载/分批滚动）改用 `_count_unique_cards()`——`extract_jobs` 在 JS 侧已按 jobId 去重，重复推荐卡不再灌进 `state.total_cards`。此前 150 卡仅 35 个唯一岗位仍按 150 累计，导致池"看起来没穷尽"、门禁卡住。
+- **WebBridge daemon 掉线自愈**：`health_check` 拆出探活原语，掉线时自动拉起 `kimi-webbridge run --addr 127.0.0.1:10086` 并复检；`BOSS_WEBBRIDGE_AUTORESTART=0` 可关闭。此前 daemon 掉线只能人工重启扩展，连续批量投递中途断链的全部会话直接熄灭。
+- 更正一处口径：`build_page_window` 的窗口计数，是对齐页面卡片数的（不进池容量链路），本次不动；池容量在 `recommend_loader` 的 `state.total_cards`。
+
+验证：源码树全量回归 699 passed（0 失败，含上一版基线全部用例 + 本版新增 5 条阻塞用例）；tests 包随分发包附带，README-测试物料.md 含按步骤可复现的运行记录（主包解压 → 物料包覆盖投放 → `python -m pytest tests -q`）。
 
 ### 更新日志表述整理（26.12.11-c）
 
