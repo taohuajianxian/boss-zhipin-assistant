@@ -2,11 +2,11 @@
 name: boss-zhipin-deliver
 slug: boss-zhipin-assistant
 displayName: BOSS直聘自动化投递
-version: "26.12.12-c"
+version: "26.12.12-d"
 description: BOSS直聘自动化投递技能。在已登录的 Chrome 上接管职位搜索与推荐页，按你填写的求职方向、城市、薪资下限与岗位画像逐条读取 JD 并做语义判断，符合的自动投递并跟踪结果，结束时生成 HTML 投递汇总。浏览器操作依赖 Kimi WebBridge（端口 10086），全程固定在本会话独立标签页（按标签页 ID 绑定、读 JD 与每次投递前校验落点、多余 BOSS 标签页自动清理），不抢占你正在看的页面。
 summary: BOSS直聘自动化投递：在你已登录的 Chrome 上按求职方向、城市、薪资下限与岗位画像逐条读取 JD 做语义判断，符合的自动投递并跟踪结果，结束时生成 HTML 投递汇总。全程固定独立标签页并校验落点，不抢占你正在看的页面。
 metadata:
-version: "26.12.12-c"
+version: "26.12.12-d"
 ---
 
 # BOSS直聘自动化投递 Skill
@@ -137,6 +137,33 @@ python scripts/serial_loop.py --step reset-failed  # 清掉可重试失败，让
 - **漂移声明改对**：语义变化文件列全 4 个（见上节）；其余 20 个 .py 恢复 e 版字节，分发包与工程树不再整包漂移。
 - **验证数字填实**：在线 699 passed；离线口径 696 passed + 3 skipped（e2e 实测，见物料包 README 运行记录）。
 
+### 设备指纹持久化 pin：修复「每运行一次指纹就变、激活即被判 DEVICE_CONFLICT」（26.12.12-d）
+
+基线来自用户反馈《设备指纹漂移反馈-20261214》（macOS 15.1 / darwin-arm64 / Python 3.11.9）：`--activate` 当场成功并落盘 `device=dev-af7923…`，紧接着 `--status` 就变成「该码已绑定其他设备」，之后每次运行指纹再换一个。根因是这台机器上硬件分量（MachineGuid / SMBIOS / 主板 / 硬盘序列号）全采不到，`_device_anchor()` 返回空串，`device_id()` 退回 `legacy_device_id()`；而旧算法把 `uuid.getnode()` 当身份分量，取不到真 MAC 时它是随机多播地址（`(node >> 40) & 0x1 == 1`），于是每个进程都算出新指纹，云端只能当新设备。
+
+本版四项修复：
+
+1. **设备串持久化 pin**（`scripts/cloud_client.py`：新增 `DEVICE_PIN = STATE_DIR/"device_pin.json"` 与 `_ensure_device_pin()`）：首次生成后原子落盘 `{device, created_at, source}`，此后一律复用，跨进程 / 跨重启不再变。初始值继承顺序为「已有 pin → `license.json` 的 device → `device_legacy.json` 的 device → 硬件锚点派生值 → 随机 `dev-` + sha256(uuid4) 前 24 位」，已按旧算法绑定的老授权靠前两级原样认回，不必重发码。
+2. **`device_id()` 加 pin 最前置分支**：pin 存在即直接返回，不再走 anchor→legacy 兜底。采得到硬件的机器（如 Windows）首轮 pin 取锚点派生值，与旧 `device_id()` 结果完全相等，设备串不变。
+3. **`legacy_device_id()` 不再把 `uuid.getnode()` 当身份来源**：判到多播随机位 `(node >> 40) & 0x1 == 1` 即把该值剔出 raw 串，只保留 `platform.system()` / `platform.machine()` / home 三个稳定分量；真 MAC 仍照旧参与，老机器旧串一字不变。
+4. **macOS 补固件分量采集与摘要上报**（`_ioreg_platform_fields()` / `_ioreg_platform_uuid()`）：darwin 上用一条 `ioreg -rd1 -c IOPlatformExpertDevice` 同时解析 `IOPlatformUUID` 与 `IOPlatformSerialNumber`，前者以原名 `smbios_uuid` 作锚点分量（与旧逻辑同名同值，`device_id` 结果因此不变），两者再以 `platform_uuid` / `platform_serial` 两个摘要字段进 `components` 上报，每项只发 SHA-256 前 16 位，不上传 UUID / 序列号原文；解析或执行失败写 `[cloud] WARN` 后继续。Windows 采集路径（`_PS_DEVICE_CMD`）与 Windows 的 components 键集、取值一字未动（无 `platform_*` 键）。
+
+配套两项口径收紧：
+
+- **激活后立即 verify 自检**（`scripts/entitlement.py::activate()`）：落盘 `license.json` 与 `sync_plan` 之后用刚写的 device 再 `cc.verify` 一次；命中 `DEVICE_CONFLICT` 时打印「本机设备指纹不可稳定采集，激活已写入但校验失败」并返回非 0，不再让用户第二天投递才发现。普通网络失败（非 403）不算激活失败。
+- **取消 legacy 本地豁免**（`status_snapshot()`）：`owner == cc.legacy_device()` 不再放行 `wrong_device`，本地判定与云端「一个码只认一个 device」口径统一；旧算法串对得上只在 stderr 告警当线索，不改判定。
+
+验证：源码树全量回归 710 passed、3 skipped（0 失败；离线口径）。本版新增 14 条用例：`tests/test_261214_device_pin.py` 8 条（无 pin 首生成与二次一致、继承 license device、继承 device_legacy device、pin 存在时不随 `uuid.getnode()` 变、随机多播位不进 raw 串、真 MAC 仍参与、activate 自检冲突返回非 0、自检通过返回 0）与 `tests/test_261214_mac_platform.py` 6 条（ioreg 两分量解析与摘要上报、受限 Mac 无 MAC 连跑三次一致、老绑定升级直接认回 `license.device`、新装 Mac 由 `IOPlatformUUID` 派生且二次运行不变、Windows 上报键集与取值不变、Windows `device_id` 与 26.12.12-c 同机实跑值逐字一致）。Windows 逐字一致另经实测复核：解包 `boss-zipin-deliver-20261212-c.zip` 与本版源码在同一台 Windows 机器、同一空 STATE_DIR 下分别实跑，`anchor`、`device_id`、`components` 三者键集与取值完全相同（如 `dev-f9bd03c6b1e09528a0efb7f3`）。macOS 分支为模拟环境（monkeypatch `_is_darwin()` + 假 ioreg 输出）验证，未在真实 macOS 设备上实跑。
+
+### 分发形态补漏：4 个存量未剥离文件补齐（26.12.12-d）
+
+`scripts/*.py` 随包下发的源码按交付规范不带注释与文档字符串。早前版本只对本轮改动过的文件执行剥离，留下 4 个自 26.12.11-e 起一直原样进包的存量文件：`scripts/serial_loop.py`（14 个 docstring、14 行 `#` 注释，其中含 26.12.10-a / 26.12.10-c 内部版本说明）、`scripts/webbridge_client.py`（3 个 docstring、3 行 `#` 注释）、`scripts/recommend_loader.py`（2 个 docstring）、`scripts/decision_schema.py`（1 个模块 docstring）。本版在打包暂存副本上用 `tools/comment_stripper.py` 补齐剥离，工程源码不改。
+
+- **保留项**：只保留 shebang（`#!/usr/bin/env python3`）与 coding 声明（`# -*- coding: utf-8 -*-`）；函数 / 类体剥离后只剩 docstring 时补 `pass`；`webbridge_client.py` 的 UTF-8 BOM 与 `__version__` / `__updated__` / `__changes__` 三个元数据赋值原值保留。
+- **等价校验**：4 个文件逐个做「剔除 docstring 节点后 `ast.dump` 比对」，结果全部一致，剥离只删注释与文档字符串，不改语义。
+- **包内自检**：主包 24 个 `.py` 除 shebang / coding 声明外 0 行 `#` 注释、0 个 docstring 残留。
+- **漂移声明**：相对 26.12.12-c 字节变化共 8 个文件——本版 4 个（`scripts/cloud_client.py`、`scripts/entitlement.py`、`SKILL.md`、`references/execution-manual.md`）加上述 4 个剥离文件；其余条目字节未动，包内仍 33 个条目、条目顺序不变。
+
 ### 三个真投暴露缺陷修复：决策按索引分文件、池容量按 jobId 去重、WebBridge 掉线自愈（26.12.12-a）
 
 - **决策不再写单文件**：`write-decision` 新增 `--index N`（不传则回退进度文件当前索引），决策按索引落盘 `decisions/decision_<N>.json`，`decision.json` 仅保留兼容镜像；`decide` 按索引优先读。修复"批量多躺一条时，决策文件被下一条覆盖、投错岗位"（源码历史引入后无人察觉，此前三版真投闸门均按流水线线性跑，未暴露）。
@@ -256,7 +283,7 @@ python scripts/serial_loop.py --step reset-failed  # 清掉可重试失败，让
 | 项 | 旧实现 | 26.12.10 |
 |---|---|---|
 | 设备串来源 | `uuid.getnode()` 单因子 | 固件锚点派生：优先 `MachineGuid`，退化到 `SMBIOS UUID`，再退化到 `主板序列号 + C 盘卷序列号`；同进程只采集一次 |
-| 分项指纹上报 | 无 | 新增 `components`：`machine_guid` / `smbios_uuid` / `board_serial` / `disk_serial` / `cpu_id` / `mac_set`，每项只上报 SHA-256 前 16 位，不传 MAC 与序列号原文 |
+| 分项指纹上报 | 无 | 新增 `components`：`machine_guid` / `smbios_uuid` / `board_serial` / `disk_serial` / `cpu_id` / `mac_set`（26.12.12-d 起 macOS 另加 `platform_uuid` / `platform_serial`，Windows 键集不变），每项只上报 SHA-256 前 16 位，不传 MAC 与序列号原文 |
 | 老用户迁移凭据 | 无 | 升级首次运行时把 `license.json` / `plan_key.json` 里的旧算法设备串落到 `device_legacy.json`，随请求上报 `legacy_device` |
 | 上报点 | 只发 `device` | `/v1/verify`、`/v1/free`（POST body）与 `/v1/key`（POST body）、`/v1/plan`（GET query，新增 `_fp_query`）四处统一走 `device_fingerprint()` |
 | 本地异机判定 | `license.json` 里的 `device` 与本机串不等即判「授权文件不属于这台电脑」 | 文件里的串等于本机**旧算法串**也放行；只认完全相等，不放松为模糊匹配 |

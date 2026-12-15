@@ -207,7 +207,10 @@ def status_snapshot(start_free: bool = False) -> dict:
 
 
         owner = license_data.get("device")
-        if owner and owner != snap["device"] and owner != cc.legacy_device():
+        if owner and owner != snap["device"] and owner == cc.legacy_device():
+            sys.stderr.write("[授权] WARN 授权文件里的设备是旧算法串，与当前设备指纹不一致；"
+                             "云端口径只认当前 device，仍判不属于这台电脑\n")
+        if owner and owner != snap["device"]:
             snap.update({
                 "allowed": False, "mode": "wrong_device",
                 "title": "授权文件不属于这台电脑",
@@ -416,6 +419,21 @@ def activate(code: str) -> int:
     })
 
     synced = cc.sync_plan(code, device)
+
+
+
+
+    try:
+        chk_status, chk_obj = cc.verify(code, device)
+    except Exception as e:
+        chk_status, chk_obj = 0, {"error": str(e)}
+    chk_err = str((chk_obj or {}).get("error_code") or "") if isinstance(chk_obj, dict) else ""
+    if chk_err == "DEVICE_CONFLICT" or chk_status == 403:
+        print("本机设备指纹不可稳定采集，激活已写入但校验失败")
+        print(f"当前设备指纹：{device}")
+        print("云端仍判「该码已绑定其他设备」。请把这一整段（含上面这行设备指纹）发给作者改绑。")
+        return 1
+
     expiry = lic.get("expires_at") or "长期"
     print(f"激活成功 | {TYPE_LABEL.get(lic.get('type'), lic.get('type'))} | 到期 {expiry[:10] if expiry != '长期' else '长期'}"
           f" | 剩余 {lic.get('days_left') if lic.get('days_left') is not None else '长期'}"

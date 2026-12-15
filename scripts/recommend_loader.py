@@ -192,7 +192,7 @@ def _count_cards():
 
 
 def _count_unique_cards():
-    """推荐池容量按 jobId 去重累计；提取失败或为空按 0 计，不回灌原始卡片数"""
+
     try:
         from scripts.webbridge_client import extract_jobs as _ej
         _jobs = _ej() or []
@@ -707,10 +707,10 @@ def get_state():
 
 
 def clear_exhausted(reason=""):
-    """只撤销"页面已穷尽"标记，保留累计计数。
 
-    用于断点续投现场探测发现 exhausted 只是过期快照（页面实际未到底/已换页）时。
-    """
+
+
+
     _load_state()
     if not _state.get("exhausted"):
         return False

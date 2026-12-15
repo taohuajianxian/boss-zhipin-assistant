@@ -27,6 +27,7 @@ import hmac
 import json
 import os
 import platform
+import re
 import socket
 import ssl
 import subprocess
@@ -66,6 +67,9 @@ SYNC_FILE = STATE_DIR / "sync.json"
 USAGE_FILE = STATE_DIR / "usage.json"
 ENDPOINT_ACK = STATE_DIR / "endpoint_ack.json"
 DEVICE_LEGACY = STATE_DIR / "device_legacy.json"
+
+
+DEVICE_PIN = STATE_DIR / "device_pin.json"
 CONFIG_FILE = SKILL_DIR / "scripts" / "cloud_config.json"
 BUNDLED_PLAN = SKILL_DIR / "dist" / "plan.json"
 TRUST_FILE = SKILL_DIR / "dist" / "trust_anchor.json"
@@ -405,6 +409,10 @@ def endpoint(strict: bool = True) -> str:
 
 
 
+
+
+
+
 _FP_CACHE = None
 _PS_TIMEOUT = 8
 _PS_DEVICE_CMD = (
@@ -425,6 +433,12 @@ _PS_DEVICE_CMD = (
     "try{$o.cpu_id=(Get-CimInstance Win32_Processor"
     " -ErrorAction Stop|Select-Object -First 1).ProcessorId}catch{};"
     "$o|ConvertTo-Json -Compress"
+)
+
+
+_FP_KEYS = (
+    "machine_guid", "smbios_uuid", "board_serial", "disk_serial", "cpu_id",
+    "platform_uuid", "platform_serial",
 )
 
 _FP_PLACEHOLDERS = {
@@ -467,11 +481,67 @@ def _fp_clean(v) -> str:
     return v
 
 
+def _is_darwin() -> bool:
+
+    return os.name != "nt" and platform.system() == "Darwin"
+
+
+
+_IO_PLATFORM_UUID_RE = re.compile(r'"IOPlatformUUID"\s*=\s*"([^"]+)"')
+_IO_PLATFORM_SERIAL_RE = re.compile(r'"IOPlatformSerialNumber"\s*=\s*"([^"]+)"')
+
+
+def _ioreg_platform_fields() -> dict:
+
+
+
+
+
+
+
+
+    fields = {}
+    try:
+        out = subprocess.run(
+            ["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
+            capture_output=True, timeout=_PS_TIMEOUT,
+        )
+        txt = (out.stdout or b"").decode("utf-8", "replace")
+        for key, pat in (("uuid", _IO_PLATFORM_UUID_RE), ("serial", _IO_PLATFORM_SERIAL_RE)):
+            m = pat.search(txt)
+            if m:
+                v = _fp_clean(m.group(1))
+                if v:
+                    fields[key] = v
+        if not fields.get("uuid"):
+            sys.stderr.write("[cloud] WARN IOPlatformUUID 未解析到，设备指纹改用 pin / 旧算法\n")
+    except Exception as e:
+        sys.stderr.write("[cloud] WARN IOPlatformUUID 采集失败（%s），"
+                         "设备指纹改用 pin / 旧算法\n" % e)
+    return fields
+
+
+def _ioreg_platform_uuid() -> str:
+
+    return _ioreg_platform_fields().get("uuid", "")
+
+
 def _collect_components() -> dict:
 
-    raw = _ps_json(_PS_DEVICE_CMD)
+    if _is_darwin():
+
+        fields = _ioreg_platform_fields()
+        raw = {}
+        if fields.get("uuid"):
+
+            raw["smbios_uuid"] = fields["uuid"]
+            raw["platform_uuid"] = fields["uuid"]
+        if fields.get("serial"):
+            raw["platform_serial"] = fields["serial"]
+    else:
+        raw = _ps_json(_PS_DEVICE_CMD)
     fp = {}
-    for k in ("machine_guid", "smbios_uuid", "board_serial", "disk_serial", "cpu_id"):
+    for k in _FP_KEYS:
         v = _fp_clean(raw.get(k))
         if v:
             fp[k] = v
@@ -510,17 +580,78 @@ def _device_anchor() -> str:
     return ""
 
 
+def _ensure_device_pin() -> str:
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+    cur = str((_read_json(DEVICE_PIN, {}) or {}).get("device") or "").strip()
+    if cur:
+        return cur
+    cur, src = "", "generated"
+    for path, key, tag in (
+        (LICENSE_FILE, "device", "license"),
+        (DEVICE_LEGACY, "device", "device_legacy"),
+    ):
+        old = str((_read_json(path, {}) or {}).get(key) or "").strip()
+        if old:
+            cur, src = old, tag
+            break
+    if not cur:
+        anchor = _device_anchor()
+        if anchor:
+            cur, src = "dev-" + hashlib.sha256(anchor.encode("utf-8")).hexdigest()[:24], "anchor"
+    if not cur:
+        cur = "dev-" + hashlib.sha256(uuid.uuid4().hex.encode("utf-8")).hexdigest()[:24]
+        src = "generated"
+    try:
+        _write_json(DEVICE_PIN, {
+            "device": cur,
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+            "source": src,
+        })
+    except Exception:
+        pass
+    return cur
+
+
 def legacy_device_id() -> str:
 
-    raw = "|".join([
-        platform.system(), platform.machine(),
-        str(uuid.getnode()), os.path.expanduser("~"),
-    ])
+
+
+
+
+
+
+    parts = [platform.system(), platform.machine()]
+    try:
+        node = uuid.getnode()
+    except Exception:
+        node = None
+    if node is not None and not ((node >> 40) & 0x1):
+        parts.append(str(node))
+    parts.append(os.path.expanduser("~"))
+    raw = "|".join(parts)
     return "dev-" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
 def device_id() -> str:
 
+    pin = _ensure_device_pin()
+    if pin:
+        return pin
     anchor = _device_anchor()
     if not anchor:
         return legacy_device_id()
@@ -529,9 +660,14 @@ def device_id() -> str:
 
 def device_components() -> dict:
 
+
+
+
+
+
     fp = device_profile()
     out = {}
-    for k in ("machine_guid", "smbios_uuid", "board_serial", "disk_serial", "cpu_id"):
+    for k in _FP_KEYS:
         v = fp.get(k)
         if v:
             out[k] = _fp_digest(v)

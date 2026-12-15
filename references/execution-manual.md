@@ -47,6 +47,7 @@ python <SKILL_DIR>/scripts/env_check.py
 | read | `serial_loop.py --step read --index N` | 读取第 N 条 JD 到 `current_jd.json` |
 | read 批量 | `serial_loop.py --step read --indices 1,3,5` | 一次读多条，逐条落盘 `current_jd_<N>.json`（投递前核对优先认该文件，避免被下一条覆盖） |
 | decide | `serial_loop.py --step decide --index N` | 执行上一步决策：投递并检查目标 |
+| write-decision | `serial_loop.py --step write-decision --index N --decision APPROVE --reason "理由"` | 按索引落盘决策到 `decisions/decision_<N>.json`（`--index` 不传则回退进度文件当前索引；批量预写须显式 `--index N`） |
 | evolve | `serial_loop.py --step evolve` | 评估结果，取下一个搜索关键词 |
 | navigate-search | `serial_loop.py --step navigate-search --keyword "词"` | 按关键词搜索导航 |
 | finish | `serial_loop.py --step finish` | 生成投递汇总 HTML（强制） |
@@ -163,8 +164,10 @@ read 阶段有两类**不读 JD 的自动跳过**（均直接写 `decision.json=
 **3b-2. 写入方式**（优先 CLI，脚本原子覆写）
 
 ```
-python scripts/serial_loop.py --step write-decision --decision APPROVE --reason "文旅项目运营，12-18K，杭州，方向匹配"
+python scripts/serial_loop.py --step write-decision --index N --decision APPROVE --reason "文旅项目运营，12-18K，杭州，方向匹配"
 ```
+
+`--index N`：决策按索引落盘到 `decisions/decision_<N>.json`（`decision.json` 仅保留兼容镜像），批量预写多条决策时**必须显式传 `--index`**，否则会互相覆盖；不传则回退进度文件当前索引。`decide` 按索引优先读对应文件。
 
 **3b-3. 手写兜底（仅 CLI 不可用时）** —— 整块覆写 `decision.json`：
 

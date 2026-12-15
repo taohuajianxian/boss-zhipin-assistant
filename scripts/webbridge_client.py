@@ -271,12 +271,12 @@ def click(selector, session=SESSION):
 
 
 def scroll_page(session=SESSION):
-    """滚动触发懒加载。
 
-    关键：一次性 scrollTo 到底后，滚动位置不再变化，浏览器不会再派发 scroll 事件，
-    前端懒加载收不到通知 -> 卡片数恒定 -> 被误判为“页面穷尽”。
-    因此这里先小幅上移制造位移，再回到底部并显式派发 scroll 事件。
-    """
+
+
+
+
+
     evaluate(
         "(function(){"
         "var se=document.scrollingElement||document.documentElement;"
@@ -1013,7 +1013,7 @@ def _probe_tcp(host, port, timeout=5):
 
 
 def _maybe_restart_daemon():
-    """daemon 掉线时自动拉起；BOSS_WEBBRIDGE_AUTORESTART=0 可关闭"""
+
     if os.environ.get("BOSS_WEBBRIDGE_AUTORESTART", "1") == "0":
         return False
     if os.name == "nt":
@@ -1201,8 +1201,8 @@ def _target_tab_expired(rec):
             try:
                 dt = datetime.strptime(updated, fmt)
                 now = datetime.now()
-                # 跨天一律视为过期：隔夜的关键词页没有任何复用价值，
-                # 复用它只会让新建的标签页莫名其妙带着昨天的搜索词。
+
+
                 if dt.date() != now.date():
                     return True
                 ttl = int(rec.get("ttl") or _tab_state_ttl())
@@ -1441,7 +1441,7 @@ def ensure_active_tab_ex(session=SESSION, timeout_wait=10, expect_url=None,
 
     try:
         if fresh_tab:
-            # 自检/修复场景：不认台账里上次的关键词页，一律用干净入口。
+
             expect = ""
             want_tid = ""
         else:
@@ -1700,11 +1700,11 @@ _PROBE_STATE_JS = r"""
 
 
 def probe_scroll_metrics(session=SESSION):
-    """只读探测当前页面现场：URL / 滚动深度 / DOM 卡片数 / 可见 jobId 列表。
 
-    约束：本函数绝不滚动、不刷新、不点击，仅供断点续投判定使用。
-    返回 dict；WebBridge 不可达或解析失败时 ok=False。
-    """
+
+
+
+
     try:
         code = _PROBE_STATE_JS.replace(
             "__SELS__", json.dumps(_JOB_CARD_CANDIDATES, ensure_ascii=False))
