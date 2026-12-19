@@ -85,15 +85,72 @@ def _decision_path(index):
     return os.path.join(DECISION_DIR, "decision_{0}.json".format(index))
 
 
+
+_DECISION_VALID_VALUES = ('APPROVE', 'REJECT', 'NEED_JD')
+
+_DECISION_DUMP_ERRORS = {'count': 0, 'last': ''}
+
+
+def _assert_decision_payload(index, data):
+
+
+
+
+
+
+
+
+
+    if data is None or not isinstance(data, dict):
+        raise ValueError(
+            "[决策] ✗ 决策载荷非法: 期望 dict 且非 None, 实际 {0}".format(type(data).__name__))
+    if not data:
+        raise ValueError("[决策] ✗ 决策载荷为空 dict，拒绝落盘")
+    _dec = str(data.get('decision') or '').strip().upper()
+    if _dec not in _DECISION_VALID_VALUES:
+        raise ValueError(
+            "[决策] ✗ decision 取值非法: {0!r}，合法取值 {1}".format(
+                data.get('decision'), list(_DECISION_VALID_VALUES)))
+    _jid = str(data.get('jobId') or data.get('job_id') or '').strip()
+    if not _jid:
+        raise ValueError(
+            "[决策] ✗ 第 {0} 条决策缺少 jobId，拒绝落盘"
+            "（无岗位标识时 decide 无法回指岗位，会误投上一条）".format(index))
+
+
 def _dump_decision(index, data):
 
     if isinstance(index, int) and index > 0:
+        _assert_decision_payload(index, data)
         try:
             os.makedirs(DECISION_DIR, exist_ok=True)
             atomic_dump_json(_decision_path(index), data, indent=2)
-        except Exception:
-            pass
+        except Exception as e:
+            _DECISION_DUMP_ERRORS['count'] += 1
+            _DECISION_DUMP_ERRORS['last'] = str(e)
+            print(f"[决策] ⚠ 决策落盘失败 decisions/decision_{index}.json: {e}"
+                  f"（累计失败 {_DECISION_DUMP_ERRORS['count']} 次）")
+            print("[决策] ★ 该条决策未落盘，decide 可能读不到本条决策；"
+                  "请检查磁盘空间/目录权限后重写决策，勿直接投递")
     atomic_dump_json(DECISION_FILE, data, indent=2)
+
+
+def _dump_decision_checked(index, data, context='决策落盘'):
+
+
+
+
+
+    try:
+        _dump_decision(index, data)
+        return True
+    except ValueError as _e:
+        _DECISION_DUMP_ERRORS['count'] += 1
+        _DECISION_DUMP_ERRORS['last'] = str(_e)
+        print(f"[决策] ✗ {context}被拒: {_e}")
+        print("[决策] ★ 处置: 先运行 --step next-batch 加载岗位并 --step read 生成 current_jd.json，"
+              "使该条决策能回指具体岗位后重新写入，切勿直接投递")
+        return False
 
 
 LAST_DECISION_FILE = os.path.join(WORK_DIR, "decision_last.json")
@@ -636,6 +693,182 @@ def _append_recent_result(entry):
         print(f"[串行] 警告: 最近结果留档失败 {e}")
 
 
+
+SKIPPED_BACKFILL_KEY = 'skipped_backfill'
+
+
+def _backfill_unprocessed_as_skipped(jobs, progress, stop_code='target_reached',
+                                     exclude_index=None):
+
+
+
+
+
+
+
+
+
+
+    if not isinstance(progress, dict):
+        return 0
+    jobs = jobs or []
+    _done = set()
+    for _i in (progress.get('processed') or []):
+        try:
+            _done.add(int(_i))
+        except (TypeError, ValueError):
+            continue
+    _results = progress.setdefault('results', [])
+    _already = set()
+    for _r in _results:
+        if isinstance(_r, dict) and _r.get('skip_kind') == stop_code:
+            try:
+                _already.add(int(_r.get('index')))
+            except (TypeError, ValueError):
+                continue
+    _now = time.strftime('%Y-%m-%d %H:%M:%S')
+    _skipped = []
+    for _i, _job in enumerate(jobs, start=1):
+        if _i in _done or _i in _already or _i == exclude_index:
+            continue
+        _job = _job if isinstance(_job, dict) else {}
+        _results.append({
+            'index': _i,
+            'jobId': str(_job.get('jobId') or ''),
+            'title': _job.get('title') or '',
+            'company': (_job.get('company') or '').strip(),
+            'salary': (_job.get('salary') or '').strip(),
+            'industry': (_job.get('industry') or '').strip(),
+            'decision': '',
+            'reason': '未投递: 日目标已达成停机，本轮剩余岗位未处理',
+            'page_order': _job.get('page_order', '?'),
+            'deliver_status': 'skipped',
+            'deliver_detail': '未投递(日目标达成停机, 本轮未处理)',
+            'skip_kind': stop_code,
+            'skipped_at': _now,
+        })
+        _done.add(_i)
+        _skipped.append(_i)
+    if not _skipped:
+        return 0
+    progress['processed'] = sorted(_done)
+    progress[SKIPPED_BACKFILL_KEY] = {
+        'stop_code': stop_code,
+        'count': len(_skipped),
+        'indexes': _skipped,
+        'at': _now,
+    }
+    return len(_skipped)
+
+
+
+ARTIFACT_FINALIZE_MODES = ('keep', 'archive', 'clean')
+ARTIFACT_MODE = 'keep'
+ARTIFACT_ARCHIVE_ROOT = os.path.join(WORK_DIR, '_archive')
+
+
+def _runtime_artifact_groups():
+
+    import glob
+
+    groups = {'evidence': [], 'jd_snapshots': [], 'decisions': [], 'runtime_state': []}
+    _ev = os.path.join(WORK_DIR, 'evidence')
+    if os.path.isdir(_ev):
+        groups['evidence'].append(_ev)
+    for _pat in ('current_jd.json', 'current_jd_*.json'):
+        for _p in sorted(glob.glob(os.path.join(WORK_DIR, _pat))):
+            if os.path.isfile(_p) and _p not in groups['jd_snapshots']:
+                groups['jd_snapshots'].append(_p)
+    _dd = globals().get('DECISION_DIR') or os.path.join(WORK_DIR, 'decisions')
+    if os.path.isdir(_dd):
+        groups['decisions'].append(_dd)
+    for _pat in ('decision.json', 'decision_evidence_*.json', 'decision_sub_*.json'):
+        for _p in sorted(glob.glob(os.path.join(WORK_DIR, _pat))):
+            if os.path.isfile(_p) and _p not in groups['decisions']:
+                groups['decisions'].append(_p)
+
+
+
+
+
+
+
+
+
+
+
+
+
+    for _pat in ('jd_to_read.json', 'page_window.json', 'page_state.json',
+                 'page_probe.json', 'read_log.json', 'decision_last.json',
+                 'decision_guard.json', 'no_new_streak.json', 'batch_state.json'):
+        for _p in sorted(glob.glob(os.path.join(WORK_DIR, _pat))):
+            if os.path.isfile(_p) and _p not in groups['runtime_state']:
+                groups['runtime_state'].append(_p)
+    return {_k: _v for _k, _v in groups.items() if _v}
+
+
+def _finalize_run_artifacts(mode=None):
+
+
+
+
+
+
+
+    import shutil
+
+    _mode = str(mode if mode is not None else ARTIFACT_MODE or 'keep').strip().lower()
+    if _mode not in ARTIFACT_FINALIZE_MODES:
+        print(f"[收尾] ⚠ 未知的中间产物处理模式 {mode!r}，已按 keep 处理")
+        _mode = 'keep'
+    _groups = _runtime_artifact_groups()
+    _total = sum(len(_v) for _v in _groups.values())
+
+    if _mode == 'keep':
+        print(f"[收尾] 运行中间产物: 保留现状（检出 {_total} 项：evidence/、current_jd*.json、"
+              f"decisions/、运行现场文件 jd_to_read/page_window/decision_last 等）；"
+              f"如需归档或清理请加 --finalize-artifacts archive|clean")
+        return {'mode': 'keep', 'total': _total, 'archived': 0, 'cleaned': 0, 'failed': 0, 'dest': ''}
+
+    if _mode == 'archive':
+        _dest = os.path.join(ARTIFACT_ARCHIVE_ROOT, 'run_' + time.strftime('%Y%m%d_%H%M%S'))
+        try:
+            os.makedirs(_dest, exist_ok=True)
+        except Exception as e:
+            print(f"[收尾] ⚠ 归档目录创建失败 {_dest}: {e}（未归档任何文件）")
+            return {'mode': 'archive', 'archived': 0, 'failed': _total, 'dest': ''}
+        _ok, _fail = 0, []
+        for _paths in _groups.values():
+            for _src in _paths:
+                try:
+                    shutil.move(_src, os.path.join(_dest, os.path.basename(_src)))
+                    _ok += 1
+                except Exception as e:
+                    _fail.append(f"{os.path.basename(_src)}: {e}")
+        print(f"[收尾] 运行中间产物已归档 {_ok} 项 → {_dest}")
+        if _fail:
+            print(f"[收尾] ⚠ 归档失败 {len(_fail)} 项: {_fail[0]}")
+        return {'mode': 'archive', 'archived': _ok, 'failed': len(_fail), 'dest': _dest}
+
+    _ok, _fail = 0, []
+    for _paths in _groups.values():
+        for _src in _paths:
+            try:
+                if os.path.isdir(_src):
+                    shutil.rmtree(_src)
+                else:
+                    os.remove(_src)
+                _ok += 1
+            except Exception as e:
+                _fail.append(f"{os.path.basename(_src)}: {e}")
+    print(f"[收尾] 运行中间产物已清理 {_ok} 项"
+          f"（decision_audit.jsonl / serial_progress.json / 投递汇总.html 等永久数据保留）")
+    if _fail:
+        print(f"[收尾] ⚠ 清理失败 {len(_fail)} 项: {_fail[0]}")
+    return {'mode': 'clean', 'cleaned': _ok, 'failed': len(_fail), 'archived': 0, 'dest': ''}
+
+
 def _recent_result_rows(fallback_results=None, limit=10):
 
 
@@ -828,6 +1061,51 @@ def _eff_target():
         return int(DAILY_TARGET)
 
 
+def _format_target_breakdown(base, done, extra_raw, total):
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+    base = int(base or 0)
+    done = int(done or 0)
+    extra_raw = int(extra_raw or 0)
+    total = int(total or 0)
+    if extra_raw == 0:
+        lines = [f"[初始化] ★ 投递目标: {base} 份（基础日目标，今日未设临时配额）"]
+        if done > base:
+            lines.append(f"[初始化]   今日已投 {done} 份（已超基础目标）；"
+                         f"如需继续投递请用 --extra 追加，追加部分叠加在今日已投之上")
+        return lines
+    if done > base and total == done + extra_raw:
+        return [
+            f"[初始化] ★ 投递目标: {total} 份",
+            f"[初始化]   拆解: 今日已投 {done} + 今日临时配额 {extra_raw:+d} = {total} 份",
+            f"[初始化]   说明: 今日已投 {done} 份已超过基础日目标 {base} 份，"
+            f"临时配额叠加在已投数之上，不重复补投已完成部分",
+        ]
+    if done <= base and total == base + extra_raw:
+        return [
+            f"[初始化] ★ 投递目标: {total} 份",
+            f"[初始化]   拆解: 基础日目标 {base} + 今日临时配额 {extra_raw:+d} = {total} 份",
+        ]
+    return [
+        f"[初始化] ★ 投递目标: {total} 份",
+        f"[初始化]   今日已投 {done} 份，剩余 {max(0, total - done)} 份"
+        f"（配额文件与原始输入不一致，不展示拆解算式）",
+    ]
+
+
 def step_init(city_code=_PROFILE_CITY):
 
 
@@ -926,14 +1204,27 @@ def step_init(city_code=_PROFILE_CITY):
 
     try:
         from scripts.profile_loader import effective_daily_target as _edt
+        from scripts.profile_loader import get_daily_extra_raw as _gder
         _tgt_show = _edt(DAILY_TARGET)
+        _extra_show = int(_gder() or 0)
     except Exception:
         _tgt_show = DAILY_TARGET
-    if _tgt_show != DAILY_TARGET:
-        print(f"[初始化] ★ 投递目标: {_tgt_show} 份"
-              f"（基础 {DAILY_TARGET} + 今日临时 {_tgt_show - DAILY_TARGET:+d}）")
-    else:
-        print(f"[初始化] ★ 投递目标: {DAILY_TARGET} 份")
+        _extra_show = 0
+
+
+    _today_done_show = 0
+    try:
+        from scripts import stats_core as _sc0
+        try:
+            _tj0 = (_sc0.compute(WORK_DIR) or {}).get('today') or {}
+        except TypeError:
+            _tj0 = (_sc0.compute() or {}).get('today') or {}
+        _today_done_show = int(_tj0.get('success_effective') or _tj0.get('success') or 0)
+    except Exception:
+        _today_done_show = 0
+    for _line in _format_target_breakdown(DAILY_TARGET, _today_done_show,
+                                          _extra_show, _tgt_show):
+        print(_line)
     print(f"[初始化] ★ 下一步: python serial_loop.py --step next-batch")
     print(f"[初始化] ★ 然后AI对本批岗位做语义初筛，逐条 --step read/decide")
 
@@ -2666,13 +2957,16 @@ def step_read(index):
     if _align_note:
         print(f"[对齐] {_align_note}")
     if not _align_ok:
-        _dump_decision(index, {'decision': 'REJECT', 'reason': '岗位已不在当前页面（漂移失联），跳过不猜测',
-                       'auto_reject': {'kind': 'drift', 'reason': '岗位已不在当前页面（漂移失联），跳过不猜测'}})
+        _ok = _dump_decision_checked(index, {'decision': 'REJECT', 'jobId': jid,
+                       'reason': '岗位已不在当前页面（漂移失联），跳过不猜测',
+                       'auto_reject': {'kind': 'drift', 'reason': '岗位已不在当前页面（漂移失联），跳过不猜测'}},
+                       '岗位失联自动跳过')
         _pg = load_serial_progress()
         _pg['current_index'] = index
         _pg['total'] = len(jobs)
         save_serial_progress(_pg)
-        print("★ 已自动写入 decision.json = REJECT（岗位失联）")
+        print("★ 已自动写入 decision.json = REJECT（岗位失联）" if _ok else
+              "★ 本条未生成 decision 文件（缺 jobId），跳过已记入 serial_progress.json")
         _write_auto_skip_current_jd(index, job, "drift",
                                     "岗位已不在当前页面（漂移失联），跳过不猜测")
 
@@ -2698,13 +2992,16 @@ def step_read(index):
 
     if jid and jid in _delivered_ids():
         print(f"[串行] 已投递过，跳过重复投递: {title} | {company}")
-        _dump_decision(index, {'decision': 'REJECT', 'reason': '重复投递拦截: 该 jobId 已在累计台账中投递成功',
-                       'auto_reject': {'kind': 'dup', 'reason': '重复投递拦截: 该 jobId 已在累计台账中投递成功'}})
+        _ok = _dump_decision_checked(index, {'decision': 'REJECT', 'jobId': jid,
+                       'reason': '重复投递拦截: 该 jobId 已在累计台账中投递成功',
+                       'auto_reject': {'kind': 'dup', 'reason': '重复投递拦截: 该 jobId 已在累计台账中投递成功'}},
+                       '重复投递拦截')
         _pg = load_serial_progress()
         _pg['current_index'] = index
         _pg['total'] = len(jobs)
         save_serial_progress(_pg)
-        print("★ 已自动写入 decision.json = REJECT（重复投递拦截）")
+        print("★ 已自动写入 decision.json = REJECT（重复投递拦截）" if _ok else
+              "★ 本条未生成 decision 文件（缺 jobId），跳过已记入 serial_progress.json")
         _write_auto_skip_current_jd(index, job, "dup",
                                     "重复投递拦截: 该 jobId 已在累计台账中投递成功")
         print(f"★ 下一步: python serial_loop.py --step decide --index {index}")
@@ -2715,13 +3012,16 @@ def step_read(index):
         _why = job.get('rule_reason') or '规则层硬排除'
         print(f"[串行] 规则排除，跳过读取: {title} | {company}")
         print(f"[串行] 排除理由: {_why}")
-        _dump_decision(index, {'decision': 'REJECT', 'reason': f'规则排除: {_why}',
-                       'auto_reject': {'kind': 'rule_skip', 'reason': f'规则排除: {_why}'}})
+        _ok = _dump_decision_checked(index, {'decision': 'REJECT', 'jobId': jid,
+                       'reason': f'规则排除: {_why}',
+                       'auto_reject': {'kind': 'rule_skip', 'reason': f'规则排除: {_why}'}},
+                       '规则排除决策')
         _pg = load_serial_progress()
         _pg['current_index'] = index
         _pg['total'] = len(jobs)
         save_serial_progress(_pg)
-        print(f"★ 已自动写入 decision.json = REJECT")
+        print(f"★ 已自动写入 decision.json = REJECT" if _ok else
+              "★ 本条未生成 decision 文件（缺 jobId），跳过已记入 serial_progress.json")
         _write_auto_skip_current_jd(index, job, "rule_skip", f"规则排除: {_why}")
         print(f"★ 下一步: python serial_loop.py --step decide --index {index}")
         return True
@@ -3215,7 +3515,20 @@ def step_write_decision(decision, reason='', sub_json='', evidence_json='', sub_
             index = int(load_serial_progress().get("current_index") or 0)
         except Exception:
             index = 0
-    _dump_decision(index, data)
+
+    if isinstance(index, int) and index > 0 \
+            and not str(data.get('jobId') or data.get('job_id') or '').strip():
+        try:
+            _qjobs = load_jobs()
+            if 1 <= index <= len(_qjobs):
+                _qj = str((_qjobs[index - 1] or {}).get('jobId', '') or '').strip()
+                if _qj:
+                    data['jobId'] = _qj
+                    print(f"[决策] · 已按队列第 {index} 条补齐 jobId: {_qj}")
+        except Exception as _e:
+            print(f"[决策] WARN 按队列补齐 jobId 失败: {_e}")
+    if not _dump_decision_checked(index, data, '决策写入'):
+        return False
     if isinstance(index, int) and index > 0:
         print(f"[决策] ✓ 决策已落盘 → decisions/decision_{index}.json（decision.json 保留兼容镜像）: {decision}")
         print(f"[决策] · 投递前请核对 decisions/decision_{index}.json 的 jobId 与本条 JD 一致")
@@ -3461,7 +3774,7 @@ def step_decide(index):
 
                 decision_data.setdefault('original_decision', orig_dec)
                 decision_data.setdefault('original_reason', orig_rea)
-                _dump_decision(index, decision_data)
+                _dump_decision_checked(index, decision_data, '取证门改判决策')
                 print("[串行] ⚠ APPROVE 被取证门强制改判 REJECT（已保留 original_decision/original_reason）")
         elif _gate.get('evidence_ok') is True and _gate.get('mode') != 'off':
 
@@ -3487,6 +3800,11 @@ def step_decide(index):
     jid = job.get('jobId', '')
     title = job.get('title', '')
 
+
+
+    if jid and not str(decision_data.get('jobId') or decision_data.get('job_id') or '').strip():
+        decision_data['jobId'] = jid
+
     print(f"[串行] [{index}/{len(jobs)}] AI决策: {decision}")
     print(f"[串行] 理由: {reason}")
 
@@ -3502,7 +3820,7 @@ def step_decide(index):
         decision_data.setdefault('original_reason', str(decision_data.get('reason', '') or ''))
         decision_data['decision'] = decision
         decision_data['reason'] = reason
-        _dump_decision(index, decision_data)
+        _dump_decision_checked(index, decision_data, '去重拦截改判决策')
 
 
     if decision == 'APPROVE':
@@ -3516,7 +3834,7 @@ def step_decide(index):
             decision_data.setdefault('original_reason', str(decision_data.get('reason', '') or ''))
             decision_data['decision'] = decision
             decision_data['reason'] = reason
-            _dump_decision(index, decision_data)
+            _dump_decision_checked(index, decision_data, '规则拦截改判决策')
 
     result_entry = {
         'index': index,
@@ -3750,11 +4068,19 @@ def step_decide(index):
             print(f"\n[串行] ★★★ 今日投递目标 {_eff_target()} 份已达成！★★★")
             progress['target_met'] = True
 
-            _halt('target_reached',
-                  f"今日已投递 {target_check.get('today_count', DAILY_TARGET)} 份"
-                  f"，达成日目标 {_eff_target()}"
-                  f"（累计去重 {target_check.get('cumulative', '?')} 份）",
-                  progress, fatal=False)
+
+
+
+            _left_skipped = _backfill_unprocessed_as_skipped(
+                jobs, progress, 'target_reached', exclude_index=index)
+            _halt_detail = (f"今日已投递 {target_check.get('today_count', DAILY_TARGET)} 份"
+                            f"，达成日目标 {_eff_target()}"
+                            f"（累计去重 {target_check.get('cumulative', '?')} 份）")
+            if _left_skipped:
+                _halt_detail += f"，本轮剩余 {_left_skipped} 条未投递已记为跳过"
+                print(f"[串行] · 本轮剩余 {_left_skipped} 条未处理岗位已补记为 skipped（未投递），计入汇总")
+
+            _halt('target_reached', _halt_detail, progress, fatal=False)
 
             if index not in progress.get('processed', []):
                 progress.setdefault('processed', []).append(index)
@@ -3835,7 +4161,15 @@ def step_decide(index):
 
 
 
-def step_reset_failed(include_terminal=False):
+def _as_int_or_none(x):
+
+    try:
+        return int(x)
+    except (TypeError, ValueError):
+        return None
+
+
+def step_reset_failed(include_terminal=False, include_skipped=False):
 
 
 
@@ -3852,10 +4186,12 @@ def step_reset_failed(include_terminal=False):
     ts = time.strftime("%Y%m%d_%H%M%S")
     archive_path = os.path.join(WORK_DIR, f"failed_archive_{ts}.json")
     archive = {"archived_at": ts, "include_terminal": include_terminal,
-               "stream_failed": [], "serial_results": []}
+               "include_skipped": include_skipped,
+               "stream_failed": [], "serial_results": [], "skipped_results": []}
     cleared_stream = 0
     kept_terminal = 0
     cleared_serial = 0
+    cleared_skipped = 0
 
 
     pm = ProgressManager(PROGRESS_FILE)
@@ -3880,6 +4216,7 @@ def step_reset_failed(include_terminal=False):
         print("[清理] serial_progress 台账损坏，已中止（台账未做任何修改，请先修复或删除该文件后重试）")
         return False
     new_results = []
+    cleared_skip_idx = set()
     for r in (progress.get('results', []) or []):
         ds = str(r.get('deliver_status') or '').lower()
         if ds in ("fail", "failed", "error"):
@@ -3889,6 +4226,17 @@ def step_reset_failed(include_terminal=False):
                 archive["serial_results"].append(r)
                 cleared_serial += 1
                 continue
+
+
+
+        if ds == "skipped" and include_skipped:
+            archive["skipped_results"].append(r)
+            cleared_skipped += 1
+            try:
+                cleared_skip_idx.add(int(r.get('index')))
+            except (TypeError, ValueError):
+                pass
+            continue
         new_results.append(r)
 
 
@@ -3908,6 +4256,35 @@ def step_reset_failed(include_terminal=False):
         return False
     try:
         progress['results'] = new_results
+        if cleared_skip_idx:
+
+
+            _still = set()
+            for _r in new_results:
+                try:
+                    _still.add(int(_r.get('index')))
+                except (TypeError, ValueError):
+                    pass
+            _keep_processed = []
+            for _i in (progress.get('processed') or []):
+                try:
+                    _ii = int(_i)
+                except (TypeError, ValueError):
+                    _keep_processed.append(_i)
+                    continue
+                if _ii in cleared_skip_idx and _ii not in _still:
+                    continue
+                _keep_processed.append(_i)
+            progress['processed'] = _keep_processed
+            _bf = progress.get(SKIPPED_BACKFILL_KEY)
+            if isinstance(_bf, dict):
+                _left = [x for x in (_bf.get('indexes') or [])
+                         if _as_int_or_none(x) not in cleared_skip_idx]
+                if _left:
+                    _bf['indexes'] = _left
+                    _bf['count'] = len(_left)
+                else:
+                    progress.pop(SKIPPED_BACKFILL_KEY, None)
         save_serial_progress(progress)
     except Exception as e:
         print(f"[清理] serial_progress 写回失败（归档已留证，可重跑本步骤收敛）: {e}")
@@ -3918,9 +4295,15 @@ def step_reset_failed(include_terminal=False):
     print("[清理] ═══ 失败记录已归档并清除 ═══")
     print(f"[清理] 归档: {archive_path}")
     print(f"[清理] 清除 stream_progress {cleared_stream} 条 / serial_progress {cleared_serial} 条")
+    if cleared_skipped:
+        print(f"[清理] 清回停机补记的 skipped {cleared_skipped} 条"
+              f"（已从 results 归档并从 processed 移除，这些岗位重新成为候选）")
+    elif include_skipped:
+        print("[清理] 没有停机补记的 skipped 记录可清")
     if kept_terminal:
         print(f"[清理] 保留终止态失败 {kept_terminal} 条（重复投递/上限类，重投会撞风控）")
-    print(f"[清理] 范围: {'全部失败' if include_terminal else '仅可重试失败'}")
+    print(f"[清理] 范围: {'全部失败' if include_terminal else '仅可重试失败'}"
+          f"{' + 停机补记 skipped' if include_skipped else ''}")
     print(f"[清理] 已投递成功记录未受影响")
     print(f"[清理] 下一步: python serial_loop.py --step next-batch")
     return True
@@ -4020,6 +4403,15 @@ def step_finish():
 
         progress = load_serial_progress()
 
+
+        _skip_recs = [_r for _r in (progress.get('results') or [])
+                      if isinstance(_r, dict)
+                      and str(_r.get('deliver_status') or '').strip().lower() == 'skipped']
+        _skip_bf = progress.get(SKIPPED_BACKFILL_KEY) or {}
+        _skip_bf_n = int(_skip_bf.get('count') or 0)
+        print(f"已跳过/未投递: {len(_skip_recs)} 条"
+              + (f"（其中本轮停机补记 {_skip_bf_n} 条）" if _skip_bf_n else ""))
+
         if progress.get('stop_reason'):
             print(f"停机原因码: {progress['stop_reason']}")
             print(f"停止原因: {stop_describe(progress['stop_reason'], progress.get('stop_detail', ''))}")
@@ -4061,6 +4453,9 @@ def step_finish():
             except Exception as _e:
                 _line = f"本轮结束：无停机原因码，且现场状态读取失败（{_e}），无法确认是主动结束还是页面穷尽"
             print(f"停止原因: {_line}")
+
+
+        _finalize_run_artifacts()
 
         print(f"{'='*60}")
     else:
@@ -4529,17 +4924,28 @@ def main():
     parser.add_argument("--step", required=True,
                         choices=['init', 'next-batch', 'build-queue', 'read', 'write-decision',
                                  'decide', 'evolve', 'navigate-search', 'add-keyword',
-                                 'finish', 'status', 'reset-failed', 'doctor', 'probe'],
+                                 'finish', 'status', 'reset-failed', 'doctor', 'probe',
+                                 'finalize'],
                         help="执行步骤 (reset-failed: 归档并清除失败记录; "
-                             "doctor [--tabs]: B方案诊断; probe: 只读探测断点现场状态)")
+                             "doctor [--tabs]: B方案诊断; probe: 只读探测断点现场状态; "
+                             "finalize: 单独收尾运行中间产物，配合 --finalize-artifacts)")
     parser.add_argument("--include-terminal", action="store_true",
                         help="reset-failed 时连终止态失败(重复投递/上限类)一起清除，慎用")
+    parser.add_argument("--include-skipped", action="store_true",
+                        help="reset-failed 时把停机补记的 skipped（日目标达成时本轮未处理的"
+                             "剩余岗位）也清回候选：从 results 归档并从 processed 移除")
     parser.add_argument("--index", type=int, default=0,
                         help="处理第几条 (read/decide时需要)")
     parser.add_argument("--indices", default="",
                         help="read：一次读多条，如 1,3,5；每条落盘 current_jd_<N>.json 并只打印摘要")
     parser.add_argument("--extra", type=int, default=None,
                         help="init：今天临时加减投递目标（如 +11 传 11，0 传 0 清除）；不改 user_profile.json")
+    parser.add_argument("--finalize-artifacts", default='keep', dest='finalize_artifacts',
+                        choices=list(ARTIFACT_FINALIZE_MODES),
+                        help="运行中间产物收尾：keep=保留现状(默认，与旧行为一致)；"
+                             "archive=归档到 _archive/run_<时间戳>/；"
+                             "clean=直接删除 evidence/、current_jd*.json、decisions/ 等"
+                             "（decision_audit.jsonl、serial_progress.json、投递汇总.html 等永久数据不受影响）")
     parser.add_argument("--decision", default="",
                         help="AI决策 APPROVE/REJECT (write-decision时需要)")
     parser.add_argument("--reason", default="",
@@ -4567,6 +4973,9 @@ def main():
     args = parser.parse_args()
 
 
+    globals()['ARTIFACT_MODE'] = (getattr(args, 'finalize_artifacts', 'keep') or 'keep')
+
+
 
 
 
@@ -4584,7 +4993,7 @@ def main():
     try:
 
 
-        if args.step not in ('finish', 'status', 'probe'):
+        if args.step not in ('finish', 'status', 'probe', 'finalize'):
             if args.step == 'init' and args.ack_risk:
                 ack_stop('--ack-risk 人工确认')
             elif _halt_guard(f"--step {args.step}"):
@@ -4608,12 +5017,21 @@ def main():
                             _today_done = 0
                         _need = _today_done + _extra_in - int(_pl.DAILY_TARGET)
                         if _need > _extra_in:
+
+
+
+
                             _extra_in = _need
-                    _e = _pl.set_daily_extra(_extra_in)
+
+
+                    _e = _pl.set_daily_extra(_extra_in, args.extra)
                     _eft = _pl.effective_daily_target()
                     if _e:
                         if _today_done:
-                            print(f"[配额] 今天已投 {_today_done} 份，再追加 {int(args.extra)} 份 → "
+
+
+                            print(f"[配额] 今天已投 {_today_done} 份（基础日目标 "
+                                  f"{int(_pl.DAILY_TARGET)} 份），临时配额 {int(args.extra):+d} 份 → "
                                   f"生效目标 {_eft} 份（次日自动失效）")
                         else:
                             print(f"[配额] 今天临时配额 {_e:+d} 份，生效目标 {_eft} 份（次日自动失效）")
@@ -4678,7 +5096,8 @@ def main():
             step_add_keyword(args.keyword)
 
         elif args.step == 'reset-failed':
-            step_reset_failed(include_terminal=getattr(args, 'include_terminal', False))
+            step_reset_failed(include_terminal=getattr(args, 'include_terminal', False),
+                              include_skipped=getattr(args, 'include_skipped', False))
 
         elif args.step == 'doctor':
 
@@ -4694,6 +5113,11 @@ def main():
 
         elif args.step == 'status':
             step_status()
+
+        elif args.step == 'finalize':
+            _fo = _finalize_run_artifacts(args.finalize_artifacts)
+            if _fo.get('failed'):
+                sys.exit(1)
     finally:
 
 

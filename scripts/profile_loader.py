@@ -247,11 +247,40 @@ SESSION_NAME = USER_PROFILE.get("session_name", "boss-main")
 DAILY_QUOTA_FILE = os.path.join(WORK_DIR, "daily_quota.json")
 
 
-def set_daily_extra(extra):
+def _load_daily_quota():
+
+    import json as _json
+    import datetime as _dt
+    try:
+        if not os.path.exists(DAILY_QUOTA_FILE):
+            return {}
+        with open(DAILY_QUOTA_FILE, "r", encoding="utf-8") as f:
+            data = _json.load(f) or {}
+        if str(data.get("date") or "") != _dt.date.today().isoformat():
+            return {}
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def set_daily_extra(extra, extra_raw=None):
+
+
+
+
+
+
+
+
+
+
+
+
 
     import json as _json
     import datetime as _dt
     extra = int(extra or 0)
+    raw = extra if extra_raw is None else int(extra_raw or 0)
     if extra == 0:
         try:
             if os.path.exists(DAILY_QUOTA_FILE):
@@ -262,7 +291,8 @@ def set_daily_extra(extra):
     try:
         os.makedirs(WORK_DIR, exist_ok=True)
         with open(DAILY_QUOTA_FILE, "w", encoding="utf-8") as f:
-            _json.dump({"date": _dt.date.today().isoformat(), "extra": extra}, f)
+            _json.dump({"date": _dt.date.today().isoformat(),
+                        "extra": extra, "extra_raw": raw}, f)
     except Exception as e:
         print(f"[配额] ⚠ 临时配额写入失败: {e}")
         return 0
@@ -271,16 +301,26 @@ def set_daily_extra(extra):
 
 def get_daily_extra():
 
-    import json as _json
-    import datetime as _dt
     try:
-        if not os.path.exists(DAILY_QUOTA_FILE):
+        return int(_load_daily_quota().get("extra") or 0)
+    except Exception:
+        return 0
+
+
+def get_daily_extra_raw():
+
+
+
+
+    data = _load_daily_quota()
+    raw = data.get("extra_raw")
+    if raw is None:
+        try:
+            return int(data.get("extra") or 0)
+        except Exception:
             return 0
-        with open(DAILY_QUOTA_FILE, "r", encoding="utf-8") as f:
-            data = _json.load(f) or {}
-        if str(data.get("date") or "") != _dt.date.today().isoformat():
-            return 0
-        return int(data.get("extra") or 0)
+    try:
+        return int(raw or 0)
     except Exception:
         return 0
 

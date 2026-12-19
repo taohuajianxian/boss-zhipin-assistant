@@ -41,7 +41,7 @@ python <SKILL_DIR>/scripts/env_check.py
 | 步骤 | 命令 | 作用 |
 |---|---|---|
 | init | `serial_loop.py --step init` | 授权门禁检查、检查 WebBridge、导航推荐页、重置状态 |
-| init --extra | `serial_loop.py --step init --extra 11` | 只给今天临时加减投递目标（写 `daily_quota.json`，次日自动失效；`--extra 0` 清除），**不改 `user_profile.json`** |
+| init --extra | `serial_loop.py --step init --extra X` | 只给今天临时加减投递目标（写 `daily_quota.json`，次日自动失效；`--extra 0` 清除），**不改 `user_profile.json`**。`X` 换成你自己的数字，示例里的数字不是上限 |
 | next-batch | `serial_loop.py --step next-batch` | 滚动加载一批约 50 条岗位，追加到缓存 |
 | build-queue | `serial_loop.py --step build-queue` | 生成与当前页面等长同序的 `jd_to_read.json`（规则层自动初筛 + 索引对齐 + 关键词产出比体检） |
 | read | `serial_loop.py --step read --index N` | 读取第 N 条 JD 到 `current_jd.json` |

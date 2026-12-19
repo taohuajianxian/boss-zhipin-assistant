@@ -42,6 +42,10 @@ _READ_RETRIES = 3
 _READ_RETRY_SLEEP = 0.06
 
 
+_RELEASE_RETRIES = 5
+_RELEASE_RETRY_SLEEP = 0.08
+
+
 def _work_dir():
 
     from scripts.profile_loader import WORK_DIR
@@ -341,10 +345,56 @@ class RunLock(object):
         holder = _read_holder(self.path)
         if holder.get("token") and holder.get("token") != self.payload.get("token"):
             return
-        try:
-            os.remove(self.path)
-        except OSError:
-            pass
+
+
+
+
+
+
+        last_err = None
+        for _ in range(_RELEASE_RETRIES):
+            try:
+                os.remove(self.path)
+                return
+            except FileNotFoundError:
+                return
+            except OSError as exc:
+                last_err = exc
+                time.sleep(_RELEASE_RETRY_SLEEP)
+        print("[锁] 释放失败，锁文件仍残留：{0}（{1}）".format(self.path, last_err))
+        print("[锁] 若下一步骤提示“另一轮任务正在进行”，请确认没有其它投递进程在跑，"
+              "然后执行 python scripts/run_lock.py --clear 清理残留锁后重试。")
+
+
+def _is_self_stale(holder):
+
+
+
+
+
+
+
+
+
+    try:
+        if int(holder.get("pid") or 0) != os.getpid():
+            return False
+    except (TypeError, ValueError):
+        return False
+    _tok = holder.get("token")
+    if not isinstance(_tok, str) or not _tok.startswith("{0}-".format(os.getpid())):
+        return False
+    try:
+        _rec = float(holder.get("proc_start"))
+    except (TypeError, ValueError):
+        return False
+    _now = _proc_start_epoch(os.getpid())
+    if _now is None or abs(_now - _rec) > _PROC_START_TOLERANCE:
+        return False
+    for _lk in list(_LOCKS):
+        if _lk.payload.get("token") == _tok:
+            return False
+    return True
 
 
 def acquire(step, path=None, note=""):
@@ -376,7 +426,15 @@ def acquire(step, path=None, note=""):
             if holder.get("pid"):
                 break
     if holder.get("pid"):
-        if _holder_alive(holder):
+        if _is_self_stale(holder):
+
+
+
+
+            print("[锁] 检测到本进程上一次释放失败留下的残留锁"
+                  "（pid {0} · 步骤 {1}），自动接管清理。".format(
+                      holder.get("pid"), holder.get("step", "?")))
+        elif _holder_alive(holder):
             return None, holder
     else:
         age = _age_seconds(target)
@@ -391,10 +449,23 @@ def acquire(step, path=None, note=""):
                           "started": "刚刚"}
 
 
-    try:
-        os.remove(target)
-    except OSError:
-        pass
+
+
+    _del_err = None
+    for _ in range(_RELEASE_RETRIES):
+        try:
+            os.remove(target)
+            _del_err = None
+            break
+        except FileNotFoundError:
+            _del_err = None
+            break
+        except OSError as exc:
+            _del_err = exc
+            time.sleep(_RELEASE_RETRY_SLEEP)
+    if _del_err is not None:
+        print("[锁] 残留锁删除失败：{0}（{1}）".format(target, _del_err))
+        print("[锁] 请确认无其它投递进程后执行 python scripts/run_lock.py --clear 清理后重试。")
     if _write_exclusive(target, payload):
 
 
@@ -429,8 +500,15 @@ def main(argv=None):
         try:
             os.remove(target)
             print("[锁] 已删除 {0}（原持有者: {1}）".format(target, describe(holder)))
-        except OSError:
+        except FileNotFoundError:
             print("[锁] 本来就没人持锁")
+        except OSError as exc:
+
+
+            print("[锁] 清理失败：{0}（{1}）".format(target, exc))
+            print("      锁文件仍然存在，后续步骤仍会被判为占用；请关掉可能占用它的程序"
+                  "（杀软实时扫描、搜索索引、资源管理器预览）后重试。")
+            return 4
         return 0
     holder = _read_holder(target)
     if not holder:

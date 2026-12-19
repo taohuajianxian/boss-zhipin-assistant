@@ -1,12 +1,12 @@
-﻿---
+---
 name: boss-zhipin-deliver
 slug: boss-zhipin-assistant
 displayName: BOSS直聘自动化投递
-version: "26.12.12-d"
+version: "26.12.15-d"
 description: BOSS直聘自动化投递技能。在已登录的 Chrome 上接管职位搜索与推荐页，按你填写的求职方向、城市、薪资下限与岗位画像逐条读取 JD 并做语义判断，符合的自动投递并跟踪结果，结束时生成 HTML 投递汇总。浏览器操作依赖 Kimi WebBridge（端口 10086），全程固定在本会话独立标签页（按标签页 ID 绑定、读 JD 与每次投递前校验落点、多余 BOSS 标签页自动清理），不抢占你正在看的页面。
 summary: BOSS直聘自动化投递：在你已登录的 Chrome 上按求职方向、城市、薪资下限与岗位画像逐条读取 JD 做语义判断，符合的自动投递并跟踪结果，结束时生成 HTML 投递汇总。全程固定独立标签页并校验落点，不抢占你正在看的页面。
 metadata:
-version: "26.12.12-d"
+version: "26.12.15-d"
 ---
 
 # BOSS直聘自动化投递 Skill
@@ -47,7 +47,7 @@ version: "26.12.12-d"
 | `target_city` | string | 是 | 目标城市名，如「杭州」 |
 | `city_code` | string | 是 | 城市编码，如 `101210100`，从 BOSS直聘 URL 的 `city=` 后获取 |
 | `search_keywords` | string[] | 是 | 搜索关键词列表，顺序即权重（纯职位词，不含城市） |
-| `daily_target` | number | 是 | 每日投递目标份数 |
+| `daily_target` | number | 是 | 基础日目标份数。生效日目标 = 基础日目标 + 今日临时配额（`--extra`）。今日已投超过基础目标时，`--extra N` 的追加量叠加在今日已投之上（不重复补投已完成部分），等价 `max(基础日目标, 今日已投) + N`；这个 max 补偿由 `--extra` 入口把写入 `daily_quota.json` 的配额值放大实现（存储值 = 原始输入 + (已投 − 基础)），`effective_daily_target()` 本身只做「基础 + 配额」，不含 max 逻辑。跨天临时配额自动失效。**`daily_target` 不是投递硬顶**，真正的每日硬顶是账户额度（150 份） |
 | `min_salary_k` | number | 否 | 最低薪资门槛（K），0 表示不限，按解析区间上限判定（上限 ≥ 门槛即可谈） |
 | `prefer` | string[] | 否 | 偏好岗位 / 方向关键词 |
 | `avoid` | string[] | 否 | 排除岗位关键词 |
@@ -66,7 +66,7 @@ version: "26.12.12-d"
 
 ```
 python scripts/serial_loop.py --step init          # 授权检查 + 打开职位页
-python scripts/serial_loop.py --step init --extra 11   # 今天临时加 11 份目标（不改画像，次日自动失效；0 为清除）
+python scripts/serial_loop.py --step init --extra X   # 今天临时加 X 份目标（X 换成你的数字）：生效目标 = 基础日目标 + X；今日已投超过基础目标时叠加在已投之上（不改画像，次日自动失效；0 为清除）
 python scripts/serial_loop.py --step next-batch    # 加载一批岗位 + 重建页面窗口
 python scripts/serial_loop.py --step build-queue   # 生成与页面等长同序的队列（规则层自动初筛 + 产出比体检）
 python scripts/serial_loop.py --step read --index N    # 读第 N 条 JD
@@ -75,9 +75,132 @@ python scripts/serial_loop.py --step decide --index N  # 投或不投
 python scripts/serial_loop.py --step evolve        # 换关键词继续
 python scripts/serial_loop.py --step finish        # 生成投递汇总.html
 python scripts/serial_loop.py --step reset-failed  # 清掉可重试失败，让这些岗位重新进候选
+python scripts/serial_loop.py --step finalize --finalize-artifacts archive  # 单独收尾：归档本次运行中间产物
 ```
 
 查看进度：`python scripts/serial_loop.py --step status`
+
+### 命令行参数
+
+| 参数 | 取值 | 说明 |
+|---|---|---|
+| `--step` | `init` / `next-batch` / `build-queue` / `read` / `decide` / `write-decision` / `evolve` / `finish` / `finalize` / `reset-failed` / `probe` / `status` | 必填，指定本次要跑的步骤 |
+| `--index` | 整数 | 目标岗位在队列中的序号（与页面卡片位一致） |
+| `--indices` | `1,3,5` | 批量读多条 JD，逐条落盘 `current_jd_<N>.json` |
+| `--decision` | `APPROVE` / `REJECT` | 配合 `--step write-decision` 显式写决策 |
+| `--extra` | 整数（可为 0） | **今日临时配额**。生效日目标 = 基础日目标 + 本配额；今日已投超过基础目标时，追加量叠加在今日已投之上（等价 `max(基础日目标, 今日已投) + N`，不重复补投已完成部分）。写入 `daily_quota.json`（同时记录用户原始输入值，仅供打印拆解），不改 `user_profile.json`，跨天自动失效；传 `0` 表示清除当日临时配额 |
+| `--include-terminal` | 开关 | 配合 `--step reset-failed`，把终止态失败也一起清回候选 |
+| `--include-skipped` | 开关 | 配合 `--step reset-failed`，把**停机补记的 `skipped`**（日目标达成时本轮未处理的剩余岗位）清回候选：从 `results` 归档进 `failed_archive_*.json`，并从 `progress.processed` 移除，这些岗位重新可被选中。不加该开关时 `skipped` 一条不动（对账口径不变） |
+| `--finalize-artifacts` | `keep`（默认）/ `archive` / `clean` | 本次运行的中间产物收尾模式：`keep` 保持现状不动；`archive` 归档到 `_archive/run_<时间戳>/`；`clean` 直接删除。`--step finish` 结束时会按该参数自动执行，也可用 `--step finalize` 单独执行 |
+| `--ack-risk` | 开关 | 命中风控字样后，人工确认风险再继续 |
+
+`--step init` 会打印目标拆解。下面示例里的 `X` / `N` / `M` 都是**占位符**，运行时会替换成你自己的真实数字：
+
+```
+[初始化] ★ 投递目标: X 份
+[初始化]   拆解: 今日已投 X + 今日临时配额 +N = X 份
+[初始化]   说明: 今日已投 X 份已超过基础日目标 X 份，临时配额叠加在已投数之上，不重复补投已完成部分
+```
+
+今日已投未超过基础日目标时，拆解打印为 `基础日目标 X + 今日临时配额 +N = X 份`；未设临时配额时打印基础目标说明，已投超过基础目标则提示用 `--extra` 追加。三种情况下打印的算式都自洽，拆解用的是你 `--extra` 传入的**原始数字**（不是内部放大的配额存储值），可以直接手算核对。
+
+> **文档里的所有数字都只是占位示例，不是投递上限。** 每日真正的硬顶是你的账户额度（150 份）。`daily_target` 是「每天想投多少」的期望值，任何示例数字都不构成上限；看到示例里的数字不要当成到顶信号提前停，要停也只在命中真实硬顶或沟通额度用尽时停。
+
+### 运行中间产物收尾（26.12.15-a）
+
+`--step finish`（以及单独 `--step finalize`）支持在停机后统一处理本次运行的中间产物，由 `--finalize-artifacts` 控制，**默认 `keep` 保持原有行为不变**：
+
+| 模式 | 行为 | 适用 |
+|---|---|---|
+| `keep` | 什么都不动（默认，兼容旧行为） | 需要复盘现场、留证排查 |
+| `archive` | 把白名单产物整体移到 `_archive/run_<YYYYmmdd_HHMMSS>/` | 想净目录、又不想丢现场 |
+| `clean` | 把白名单产物直接删除 | 确认无需复盘，只要汇总页 |
+
+白名单：`current_jd.json` 与 `current_jd_*.json`（岗位快照）、`decisions/`（`decision_<N>.json` 决策槽）、`decision.json`（决策镜像）、决策配套的临时快照（形如 `decision_*_<N>.json`）、截图取证目录，以及运行现场文件 `jd_to_read.json`（待读队列快照）、`page_window.json` / `page_state.json` / `page_probe.json`（页签与落点）、`read_log.json`、`decision_last.json`（上次决策回放）、`decision_guard.json`、`no_new_streak.json`、`batch_state.json`（26.12.15-b 补齐，见后文第三轮复核）。永久数据不在收尾范围内：`stream_progress.json`（**投递主台账**，`stats_core` 的投递真源，清掉等于把已投记录与当日目标进度一起归零，下一轮会重投同一批岗位）、`decision_audit.jsonl`、`serial_progress.json`、`recent_results.json`、`投递汇总.html` 一律保留；跨轮缓存 `surface_cache.json` 也不收（删了要重建，不影响结论）。
+
+> 注意：停机时**先补记再收尾**——`target_reached` 停机路径上，本轮未处理的剩余岗位会以 `skipped`（未投递）补记进 `serial_progress.json` 的 results，因此归档/清理不会把这些「已经该算跳过」的岗位信息一起丢掉。
+>
+> 口径说明（26.12.15-a 更正）：「已跳过/未投递 N 条（其中本轮停机补记 M 条）」只在两处可查——`--step finish` 的控制台输出，以及 `serial_progress.json` 的 `results`（`deliver_status='skipped'`）与 `progress.skipped_backfill`。**`投递汇总.html` 不渲染跳过与未投递信息**，页面只列已投递与失败明细（设计如此，本版不改汇总页）。
+>
+> 补记范围只覆盖 `target_reached` 停机：连续失败、页面异常、人工中断等其它停机原因不会自动补记，这些情况以 `serial_progress.json` 的 `current_index` 与队列快照为准。
+
+### 四项缺陷修复：停机补记跳过、运行产物收尾、决策写入加固、目标口径（26.12.15-a）
+
+本版只修缺陷，不动投递判定口径，也不改 `投递汇总.html` 的表格列与筛选逻辑（结果列维持原有，不新增「投递结果 / 投递详情」列）。
+
+| # | 缺陷 | 修复 |
+|---|---|---|
+| 1 | `target_reached` 停机前没把本轮剩余岗位交代清楚：`step_finish` 打完「今日已投递 X 份，达成日目标」就 `_halt('target_reached')`，队列里没处理的岗位既不在 results 里、也不进汇总，看起来像「凭空少了几条」 | 停机前先补记：未出现在 `progress.processed` 里的剩余岗位统一以 `deliver_status='skipped'`（未投递）追加进 `serial_progress.json` 的 results，字段带 `index / jobId / title / company / salary / industry / decision / reason / page_order / skip_kind='target_reached' / skipped_at`；同时更新 `progress.processed` 与 `progress.skipped_backfill`。停机原因文案追加「本轮剩余 N 条未投递已记为跳过」，`--step finish` 输出增加「已跳过/未投递: N 条（其中本轮停机补记 M 条）」 |
+| 2 | 运行残留不清理：取证截图目录、`current_jd*.json`、`decisions/` 等中间产物停机后一直堆在根目录 | 新增 `--finalize-artifacts keep\|archive\|clean`（默认 `keep`，行为与旧版一致）与 `--step finalize`；白名单产物可归档到 `_archive/run_<时间戳>/` 或删除，永久数据（`decision_audit.jsonl` / `serial_progress.json` / `recent_results.json` / `投递汇总.html`）不动。详见「运行中间产物收尾」一节 |
+| 3 | 决策写入静默失败：`_dump_decision` 里 `except Exception: pass` 把按索引落盘的异常吞掉，决策没写进去也没有任何提示，`decide` 可能读到上一条的旧决策 | 去掉静默：落盘异常改为打印告警并累计失败计数（`_DECISION_DUMP_ERRORS`）；落盘前断言载荷（`data` 为 dict 且非 None 且非空、`decision` ∈ `APPROVE/REJECT/NEED_JD`、`jobId` 非空），不通过即明确报错并给出处置建议；`decide` / `write-decision` 侧补齐 jobId 后调用 `_dump_decision_checked`，断言失败不再中断主流程也不静默。注：断言只对索引决策（`index > 0`）生效，`decision.json` 兼容镜像保持宽松。`step_read` 的三条自动跳过分支（岗位失联 / 重复投递拦截 / 规则排除）同样走 `_dump_decision_checked`：队列允许无 jobId 的岗位进入，命中跳过时断言必然失败，此时只告警计数、不写非法索引决策、不中断整批读取，控制台按返回值区分是否真的写出了 decision |
+| 4 | 文档与实现不一致：`--extra` 只在示例注释里出现、没有独立参数条目；每日目标写成「基础 + 临时」，与代码里 `max(基础日目标, 已投数) + extra` 的补偿逻辑不符；初始化目标输出没有拆解说明 | `SKILL.md` 新增「命令行参数」表，`--extra` 独立成条并写明 `max(基础日目标, 今日已投) + extra`；`--step init` 打印目标拆解（基础 / 今日已投 / 临时配额 / 生效目标四项）并在已投超基础目标时提示用 `--extra` |
+
+### 二次复核加固：测试环境隔离、并发自检、锁释放不静默（26.12.15-b）
+
+26.12.15-a 出包前的二次复核把「测试本身」也查了一遍，查出的都不是投递逻辑缺陷，而是「测试环境不可靠 → 结论不可信」，一并修掉：
+
+| # | 问题 | 现象 | 修复 |
+|---|---|---|---|
+| 1 | `tests/conftest.py` 预建了 `config.option.basetemp` 指向的目录 | pytest 的 `TempPathFactory.getbasetemp()` 对显式 basetemp 执行 `mkdir(exist_ok=False)`，目录已存在即 `FileExistsError [WinError 183]`，任何用 `tmp_path` 的用例全部 setup ERROR（实测 `1 failed, 521 passed, 207 errors`） | 只独占创建"槽位"层 `run-<时间戳>-<pid>`，basetemp 改成槽位下不存在的子目录 `slot/pytest` 交给 pytest 建；状态目录 `BOSS_WORK_DIR` 放 `slot/work`（不放在 basetemp 里，否则建它等于又把 basetemp 建出来） |
+| 2 | 状态目录与槽位会随反复运行无限堆积 | `%TEMP%/boss-zhipin-pytest` 一天能堆 500+ 个 `run-*`（每个含 work 状态目录，部分用例还把整个工程 copytree 进去） | 每次启动顺手清 24 小时前的旧槽位，但每次**只清 5 个**（实测一次全清会把启动卡死 10 分钟以上） |
+| 3 | 套件被当成可并行 | 两个 pytest 同时跑：一边正在替换工程根文件，另一边 copytree/读取拿到半截内容，实测 `23 failed` 大批伪失败，总耗时从 275s 反常掉到 117s | 启动时扫容器内其它槽位，若其 pid 仍存活**且槽位目录是 30 分钟内的**，直接打印警告说明本次结论不可信。只判 pid 不够——pid 会被复用，实测误报过 3 个幽灵并发，所以加了新鲜度门槛 |
+| 4 | `RunLock.release()` 删锁失败被静默吞掉 | `try: os.remove(path) except OSError: pass`；Windows 上杀软/索引短暂占用即 `WinError 32`，锁文件残留 → 下一轮被判「另一轮任务正在进行」 | 5 次 × 80ms 重试；`FileNotFoundError` 视为已删；仍失败明确打印路径与 `--clear` 提示，不再静默 |
+| 5 | `run_lock.py --clear` 删锁失败谎报「本来就没人持锁」 | 清理失败时打印「[锁] 本来就没人持锁」，人以为清了，实际锁还在 | 区分 `FileNotFoundError`（真没人持锁）与其它 `OSError`（清理失败，退出码 4），并提示关闭杀软实时扫描/资源管理器预览后重试 |
+
+验证：源码树串行全量 `736 passed, 3 skipped`（第二轮当时基准，0 失败 / 0 错误），新增 4 条守卫用例（并发检测正例反例、旧槽位清理、新鲜度门槛）；第三轮复核后基准升到 `745 passed, 3 skipped`，26.12.15-c 再升到 `764 passed, 3 skipped`，见后文章节。
+
+### 第三轮复核：自我残留锁与收尾白名单（26.12.15-b）
+
+上一版修了「锁释放不静默」「测试环境隔离」，但两处都只修到一半，第三轮复核补完：
+
+| # | 问题 | 现象 | 修复 |
+|---|---|---|---|
+| 1 | `release()` 删锁失败后，同一进程再抢锁会「自己锁自己」 | 释放失败只告警、锁文件留在原地；下一次 `acquire()` 读到 `pid` 就是自己，`_holder_alive` 返回 True，报「另一轮任务正在进行（pid=自己）」——提示自相矛盾，用户只能手工 `--clear` | 新增 `_is_self_stale()`：`pid` 为本进程、`token` 为本版 `<pid>-<毫秒>` 形态、`proc_start` 与本进程一致、且该 `token` 不在 `_LOCKS` 里，四条同时成立才判自身残留并自动接管。缺一条都不接管——只看 `pid` 会误抢「同 pid 的老锁」（升级前留下的锁没有 `proc_start` / `token`），该场景已有用例锁住 |
+| 2 | 收尾白名单只收了一部分现场文件 | `_runtime_artifact_groups()` 只认截图取证目录、`current_jd*.json`、`decisions/`，但 `jd_to_read.json`（待读队列，队列门禁按它提前拦岗位）、`page_window.json`（页签/落点）、`decision_last.json`（上次决策回放依据）同样把上一轮现场带进下一轮 | 新增 `runtime_state` 分组，补入 `jd_to_read.json` / `page_window.json` / `page_state.json` / `page_probe.json` / `read_log.json` / `decision_last.json` / `decision_guard.json` / `no_new_streak.json` / `batch_state.json`；注释写明「故意不收」的 `surface_cache.json`（跨轮缓存）与永久数据。首版把 `stream_progress.json` 也当成现场文件收进来，是错的，见下表第 4 行 |
+| 3 | 版本注释口径不一致 | 本轮改的代码注释仍写 `26.12.15-a`，与 `SKILL.md` 的 `26.12.15-b` 对不上 | 本轮改动涉及的 10 处注释统一为 `26.12.15-b`；`26.12.15-a` 的历史注释按「当时做的功能」保留，不改写 |
+| 4 | 首版白名单把投递主台账当成现场文件 | `stream_progress.json` 是 `stats_core` 的投递真源（`ProgressManager` / `report_builder` / `check_delivery_target` 全读它）。被 `clean` 清掉后，已投记录与当日目标进度一起归零，下一轮重投同一批岗位、去重失效 | 从白名单移除并写进「永久数据」；用例加两条反向锁：白名单里不得出现 `stream_progress.json`、`clean` 与 `archive` 之后台账必须还在 |
+
+验证：单进程串行全量 `745 passed, 3 skipped`（collected 748，0 failed / 0 errors，273s）。新增 9 条用例：自我残留锁接管、当前持有中的锁不算残留、别的活进程仍被拦住、坏 pid 不误判（4 条）+ 白名单覆盖现场文件、archive 归档且永久数据不动、clean 只删白名单、keep 什么都不动、投递台账 clean/archive 后必须还在（5 条）。
+
+### 目标拆解算术自洽与文档数字去锚定（26.12.15-c）
+
+上一版声称修好了「目标口径」缺陷，审核实测拆解算式仍然对不上，两条都是展示/文档口径问题，**生效目标总数本身是对的**：
+
+| # | 问题 | 现象 | 修复 |
+|---|---|---|---|
+| 1 | `--step init` 的拆解打印拿「放大后的配额存储值」再套 max 公式 | 设基础目标 `X`、今日已投 `X+K`、`--extra N`，存进 `daily_quota.json` 的是 `N+K`。旧打印写 `max(X, X+K) + (N+K) = 目标`，而这条算式的左边实际等于 `X+K+N+K`，与右边对不上，前后自相矛盾。`SKILL.md` 示例还写「加 N」，与程序实际输出也不一致 | `daily_quota.json` 同时落 `extra_raw`（用户原始输入）+ `extra`（存储值）；新增 `_format_target_breakdown()`，拆解一律用**原始 `--extra`**：已投 > 基础时打「已投 + 原始 extra = 目标」，已投 ≤ 基础时打「基础 + 原始 extra = 目标」，两种情况算术都能手算对上；配额文件被手改导致两个式子都对不上时，退化为只报「目标 / 已投 / 还剩」，不摆公式。`get_daily_extra_raw()` 对老配额文件无 `extra_raw` 时回退到存储值（向后兼容） |
+| 2 | 文档把实现口径写错 | 旧稿把生效目标公式写成 max 形式，并注明该公式「与代码实现一致」。实际 `effective_daily_target()` 只做「基础 + 存储配额」，max 补偿是 `--extra` 入口放大存储值时完成的 | 文档改为「生效日目标 = 基础日目标 + 今日临时配额；已投超过基础目标时等价 `max(基础日目标, 今日已投) + N`」，并明确 **max 补偿由 `--extra` 入口放大 `daily_quota.json` 的存储值实现，`effective_daily_target()` 只做「基础 + 配额」、不含 max 逻辑** |
+| 3 | 示例里的具体数字会被弱模型当成上限 | 旧稿在示例里用具体数字写目标与进度（本节不再复述具体值，避免二次锚定）。弱模型会把示例里的基础目标数字锚定成每日上限，没到 150 硬顶就以为到顶提前停 | 分发版文档里目标类数字一律改为 `X` / `N` / `M` 占位，并在使用示例后明确标注「文档里的所有数字都只是占位示例，不是投递上限；每日真正的硬顶是账户额度 150 份」。程序运行时打印的是你自己的真实数字，不受影响 |
+
+> 口径提示：拆解里用的 `extra` 是**你传给 `--extra` 的原始数字**，不是 `daily_quota.json` 里的存储值。两者在「已投 > 基础目标」时本来就不相等（存储值被放大过），直接拿存储值手算会对不上，这是设计如此，不是算错。
+
+### 停机补记 `skipped` 与 `progress.processed` 的关系（26.12.15-c 文档补充）
+
+`target_reached` 停机补记时，剩余未处理岗位会以 `deliver_status='skipped'` 追加进 `results`，**同时其 `index` 会写进 `progress.processed`**。这是有意为之：`processed` 表示「本轮已经交代过的岗位」，补记后这些岗位已经有一条明确结论（未投递），必须记进 `processed` 才不会在下轮的「未处理」判断里被重复算进去、也不会被重复补记一遍。
+
+副作用（原文档未写，本版补上）：**同一队列加 `--extra` 继续投时，这批 `skipped` 岗位不会自动重新进入候选**——`_next_pending_index()` 按 `processed` 跳过它们。这是当前设计行为，不是 bug。
+
+需要重新投这批岗位时的显式做法：
+
+```
+python scripts/serial_loop.py --step reset-failed --include-skipped
+```
+
+该命令会把补记的 `skipped` 记录归档进 `failed_archive_*.json`（`skipped_results` 字段留证），从 `results` 移除，并从 `progress.processed` 移除这些 index，岗位重新回到候选。注意两点：
+
+- 默认不带 `--include-skipped` 时 `skipped` 一条不动，历史对账口径不变；
+- 若某个 index 在 `results` 里还有真实投递结果（极端台账），只清 `skipped` 记录、**不**把它从 `processed` 移除，避免误伤真实结果。
+
+送审附包：本版按审核要求随主包附 `boss-zhipin-deliver-<版本>-tests.zip`（含 `tests/`、`README-测试物料.md`），审核方可独立复跑；买家主包仍不含 `tests/`（运行期零依赖，且测试会暴露内部实现）。
+
+### 手册示例数字漏网与 BOM 清理（26.12.15-d）
+
+26.12.15-c 只清了 `SKILL.md` 里的示例数字，`references/execution-manual.md` 的命令表里的 `--step init --extra` 后面跟的还是写死的具体数字——与上一条阻塞同一规矩（分发版文档示例不许出现具体目标数字，弱模型会把它锚定成固定值或上限）。本版处理两处，**不改任何逻辑代码**：
+
+| # | 项 | 处理 |
+|---|---|---|
+| 1 | `references/execution-manual.md` 命令表里 `--extra` 后跟写死数字 | 改为 `--extra X`，并补注「`X` 换成你自己的数字，示例里的数字不是上限」；全文复查 `--extra` 与基础目标后的数字示例，其余命中均为历史缺陷记录里的实测规模（如真投 20 份、账户上限 150 份），不构成目标示例，保留原样 |
+| 2 | `SKILL.md` 文件头 BOM 回潮 | 再次以 UTF-8 无 BOM 形式写回，`SKILL.md` 首字节恢复为 `---`。出包脚本只处理注释剥离，不会重置编码，若用带 BOM 的编辑器写回会再次引入，后续编辑后需随手确认 |
 
 ### 标题硬排除词表精简（26.12.11-e）
 
@@ -106,6 +229,17 @@ python scripts/serial_loop.py --step reset-failed  # 清掉可重试失败，让
 | 26.12.10-b | 677 | 677 | 0 / 0 | +8：干净开页/跨天过期等 |
 | 26.12.11 | 691 | 687 | 4 / 0 | +14：占位快照/回顶续投等 |
 | 26.12.11-b/c/d | 691 → 694 | 691 → 694 | 0 / 0 | +3：本版 /proc 解析用例 |
+| 26.12.15-a | 732 | 729 | 0 / 3 | +35：停机补记、运行产物收尾、决策落盘加固、`--finalize-artifacts`、守卫用例 |
+| 26.12.15-b | 748 | 745 | 0 / 3 | +16：第一轮 +7（run_lock 释放重试 / 释放彻底失败告警 / `--clear` 失败退出码 4 共 3 条；并发检测正反例、旧槽位清理、pid 复用不误报、新鲜度门槛共 4 条；两组用例补全局状态隔离 fixture，不计用例数），第三轮 +9（自我残留锁接管 / 当前持有不算残留 / 别的活进程仍拦住 / 坏 pid 不误判 共 4 条；白名单覆盖现场文件 / archive 保留永久数据 / clean 只删白名单 / keep 不动 共 4 条；投递台账不得被收尾清掉 1 条） |
+| 26.12.15-c | 767 | 764 | 0 / 3 | +19：拆解打印算术自洽 5 条（已投超基础用原始 extra / 未超基础用基础 / 无配额只报基础 / 台账被手改退化为不摆公式 / 负配额照实打）+ 配额留痕与兼容 4 条（存储值与原始值并存 / 原始值缺省等于存储值 / 老文件无 `extra_raw` 回退 / 跨天失效与 0 清除）+ 补记 skipped 回收 5 条（默认不清 / `--include-skipped` 清回候选并归档 / 有真实结果时不误移 processed / 无 skipped 时空跑 / CLI 暴露参数）+ 文档口径守卫 4 条（禁旧「实现一致」口径 / 必须有「示例数字不是上限」与 150 硬顶 / 旧具体数字不得复现 / `--include-skipped` 与 processed 副作用必须入档） |
+| 26.12.15-d | 767 | 764 | 0 / 3 | +0：仅文档与编码，无代码变更。`references/execution-manual.md` 命令表 `--extra` 后的写死数字 → `X` 占位并补「不是上限」注；`SKILL.md` 去 BOM（首字节恢复 `---`）。用例总数与 26.12.15-c 持平 |
+
+26.12.15-a/b 的数字均为**单个 pytest 进程串行跑完**的结果（`python -m pytest tests -q`，约 4.5 分钟）。跑之前请注意三件事，否则结论不可信：
+
+1. **不要同时跑第二个 pytest**。大量用例会整体 `copytree` 工程目录并读写工程根状态文件（`run.lock` / `serial_progress.json` / `page_window.json` / streak 与配额文件），两个进程并行会互踩。26.12.15-b 起 `tests/conftest.py` 会在检测到另一个 pytest 同时在跑时直接打印警告，看到该警告本轮失败结论一律作废。
+2. **跑的过程中不要编辑工程里的文件**（改文档、改脚本、重新出包都不行）。同一批用例实测：干净串行 `745 passed`（273s，0 失败）；边跑边改工程或并行着跑，同一套代码出现过 `8 failed` / `23 failed` / `25 failed`，耗时反而掉到 117~125s（大量用例提前炸掉），失败集中在 `run_lock` / `atomic_io` / `json_read_robustness` / 状态类用例上，全是伪失败。
+3. 26.12.15-b 给 `test_run_lock.py` 与 `test_261208e_struct_cleanup.py` 加了两条 autouse fixture：每条用例前后清空 `run_lock._LOCKS`、把被替换的 `os.remove` 复位，压制「前序用例污染 → 整组锁用例集体失败」这条最常见的伪失败路径。**这类污染并不能 100% 挡住，失败时先按上面两条自查。**
+
 
 落差核对（供按文件复核）：collected 口径 775 → 677 差 −98 = −123（会话核对整批下线）+ 13 + 4 + 8（后续各版新增）；大管家问的 passed 口径 772 → 677 差 −95，在这 −98 之上还差 +3，即 09-a 当轮 WebBridge 离线临时跳过的 3 条用例在后续全量跑中未再跳过。677 之后的 +14 是 26.12.11 版新增，恢复到 691。
 
@@ -216,11 +350,11 @@ python scripts/serial_loop.py --step reset-failed  # 清掉可重试失败，让
 
 口径改词向后兼容：分类函数同时认新旧两种兜底词，旧台账条目按原口径复算，历史记录不受影响；`weak` 与 `(全页)` 的降级规则也未变。
 
-修正后 `--step finish` 的实际输出（同日 12/20 场景）：
+修正后 `--step finish` 的实际输出（示例中的数字为占位符 `M` / `N`，非上限）：
 
 ```
-停止原因: 本轮结束：今日 12/20 份未达标；页面已滚 55%，队列未穷尽、仍有剩余岗位；
-现场：页面已滚到中间(top=4601/8329, 滚动比例 55%)，旧窗口 60/450，还差约 390 个
+停止原因: 本轮结束：今日 M/N 份未达标；页面已滚 X%，队列未穷尽、仍有剩余岗位；
+现场：页面已滚到中间(top=…, 滚动比例 X%)，旧窗口 …/…，还差约 X 个
 ```
 
 ### 自检修复新开页不再带上次搜索词（26.12.10-b）
@@ -432,7 +566,7 @@ SKILL.md「决策方式」同步补了 APPROVE 的 3 条硬线（级别不越级
 | 成功口径与页面刷新 | 点了投递但消息列表查不到该会话，曾被当成「幽灵成功」单列 | 成功判定 =「立即沟通」→ 出现弹窗 →「留在此页」已点击；`chat_state=missing` **照常计入成功**，同时记 `unrefreshed`（页面刷新延迟，不需补投、不计失败）；`ghost` 恒为 0，只作兼容字段保留 |
 | 达标后仍催补投 | 已补投达标，仍打印「需补投」自相矛盾 | 达标时改说「已由后续投递补足，不影响达标」；仅在未达标时提示补投 |
 | 单条 read 被门禁误拦 | `strict_jd_gate` 只认 `current_jd_<N>.json`，单条 `read` 不写该文件，旧文件与目标岗位不匹配时被拒投 | 单条 `read` 同步落盘 `current_jd_<N>.json`，与批量读一致 |
-| 临时加量语义错 | `--extra 2` 在已投 23 份时仍按「基础 20+2」算，等于没加 | 改为「在当前已投基础上再追加 N」，生效目标 = 已投 + N；投递目标/停机理由/汇总页统一用生效目标 |
+| 临时加量语义错 | `--extra N` 在已投超过基础目标时仍按「基础 + N」算，等于没加 | 改为「在当前已投基础上再追加 N」，生效目标等价 `max(基础日目标, 已投数) + extra`；**该 max 补偿由 `--extra` 入口把写入 `daily_quota.json` 的配额值放大实现，`effective_daily_target` 只做「基础 + 配额」，不含 max 逻辑**（26.12.15-c 更正口径）；投递目标/停机理由/汇总页统一用生效目标 |
 | 同日重启丢关键词 | 同日再次 `init` 清空 `tried_keywords`，`evolve` 从第一个词重来 | 同日 `reset` 只重置页面进度，保留已尝试关键词与产出比；跨天才清空 |
 | 汇总页数字混口径 | 当天显示 26 份、排除 0 份、失败 1 份不标历史、提取量只算最后一批 | 当天改「有效投递」并标注核验无会话份数；历史失败单独标注；提取量标为「本次运行」 |
 | finish 重复写页 | 退出钩子又生成一次，日志刷两遍 | finish 生成后置位，退出钩子直接跳过 |
@@ -449,7 +583,7 @@ SKILL.md「决策方式」同步补了 APPROVE 的 3 条硬线（级别不越级
 | `read` 逐条覆盖 | 只写单个 `current_jd.json`，下一条覆盖上一条，调用次数翻倍 | `--indices 1,3,5` 批量读，逐条落 `current_jd_<N>.json`；投递前核对时优先认该文件，不会错配 |
 | 汇总页反复重写 | 每投一份都重写 `投递汇总.html` | 自动重建加 600 秒节流，最终版由 `--step finish` 出；`BOSS_FORCE_SUMMARY=1` 可强制刷新 |
 
-临时加量不再改 `user_profile.json`：`--step init --extra N` 把当天配额写进 `daily_quota.json`，`status` 会标出「临时配额 +N（基础 20）」与清除命令；`status` 的今日数一律取统一台账（与 `投递汇总.html` 同源），不再与授权侧计数混淆。
+临时加量不再改 `user_profile.json`：`--step init --extra N` 把当天配额写进 `daily_quota.json`，`status` 会标出「临时配额 +N（基础 X）」与清除命令；`status` 的今日数一律取统一台账（与 `投递汇总.html` 同源），不再与授权侧计数混淆。
 
 ### 队列与页面自动对齐（26.12.02-b）
 
@@ -603,6 +737,8 @@ python scripts/serial_loop.py --step init --ack-risk
   所以手工调试单个脚本时同样会被挡住（这是对的：它和正在跑的那轮会互相覆盖台账）。只读的 `stats_core.py` 不加锁。
   查谁占着：`python scripts/run_lock.py --info`；确认无人在跑仍提示占用：`python scripts/run_lock.py --clear`。
   `--clear` 遇持锁进程还活着会拒绝（退出码 3）——删锁等于允许两个进程同时写台账；确认要强行拆互斥才加 `--force`。
+  `--clear` 真的没删掉锁文件时返回退出码 4，并打印「清理失败」原文：Windows 上杀软实时扫描、搜索索引、资源管理器预览会短暂占用 `run.lock`，一删就 `WinError 32`。26.12.15-b 之前这种情况会被误报成「本来就没人持锁」，人以为清干净了，下一次跑还是被判占用。遇到退出码 4 时：关掉杀软实时扫描或资源管理器预览后重试，或直接删 `work/run.lock`。
+  释放锁时同样做了重试（5 次 × 80ms）：删不掉会明确打印路径与 `--clear` 提示，不再静默吞掉，避免「已经结束但锁还在」卡住下一轮。
   崩溃/强杀留下的残留锁不必手工清，下次动作类步骤会自动接管（持锁进程已退出、或 pid 已被系统复用给别的进程，都视为残留）；
 - 页面对齐以当前 DOM 实卡数为唯一真源（`--step next-batch` 重建窗口），队列与页面等长同序，`read/decide` 的 `--index` 即页面卡片位；
 - 跑长任务禁止用管道截断输出（`| Select-Object -First N`、`| head -n N`），管道提前关闭会终止 python 进程；
