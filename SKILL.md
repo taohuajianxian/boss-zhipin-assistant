@@ -2,11 +2,11 @@
 name: boss-zhipin-deliver
 slug: boss-zhipin-assistant
 displayName: BOSS直聘自动化投递
-version: "26.12.15-d"
+version: "26.12.19-b"
 description: BOSS直聘自动化投递技能。在已登录的 Chrome 上接管职位搜索与推荐页，按你填写的求职方向、城市、薪资下限与岗位画像逐条读取 JD 并做语义判断，符合的自动投递并跟踪结果，结束时生成 HTML 投递汇总。浏览器操作依赖 Kimi WebBridge（端口 10086），全程固定在本会话独立标签页（按标签页 ID 绑定、读 JD 与每次投递前校验落点、多余 BOSS 标签页自动清理），不抢占你正在看的页面。
 summary: BOSS直聘自动化投递：在你已登录的 Chrome 上按求职方向、城市、薪资下限与岗位画像逐条读取 JD 做语义判断，符合的自动投递并跟踪结果，结束时生成 HTML 投递汇总。全程固定独立标签页并校验落点，不抢占你正在看的页面。
 metadata:
-version: "26.12.15-d"
+version: "26.12.19-b"
 ---
 
 # BOSS直聘自动化投递 Skill
@@ -202,6 +202,53 @@ python scripts/serial_loop.py --step reset-failed --include-skipped
 | 1 | `references/execution-manual.md` 命令表里 `--extra` 后跟写死数字 | 改为 `--extra X`，并补注「`X` 换成你自己的数字，示例里的数字不是上限」；全文复查 `--extra` 与基础目标后的数字示例，其余命中均为历史缺陷记录里的实测规模（如真投 20 份、账户上限 150 份），不构成目标示例，保留原样 |
 | 2 | `SKILL.md` 文件头 BOM 回潮 | 再次以 UTF-8 无 BOM 形式写回，`SKILL.md` 首字节恢复为 `---`。出包脚本只处理注释剥离，不会重置编码，若用带 BOM 的编辑器写回会再次引入，后续编辑后需随手确认 |
 
+### 空占位遮蔽决策、旧决策误投与 init 跨日残留（26.12.19-a）
+
+26.12.15-d 发布后现场出现一次阻断性事故：`decisions/` 里残留上一轮的 79 个 4 字节空占位文件，本轮主文件 `decision.json` 已有合法决策（APPROVE + reason + jobId），`decide` 却读了空占位文件直接判空返回，报「无决策可校验」不投递，退出码还是 0，本轮实际少投 1 份，最后靠人工复制文件绕过。同目录另有 2 个上一轮的非空决策，队列落到同序号时会被直接采用。本版按四条约束修复，**这是默认行为变更，升级后需知悉**：
+
+| # | 问题 | 根因 | 修复 |
+|---|---|---|---|
+| 1 | 空占位文件遮蔽合法决策 | `_clear_decision_file(index)` 清槽走 `_safe_clear()`，实现是往文件里写 `null`。于是每清一次槽就留一个 4 字节占位文件，跨轮累积；而 `step_decide` 只要发现 `decisions/decision_<N>.json` 存在就优先读它，读到空 dict 立刻 `return False`，从不回看主文件 | `decide` 决策源改为「槽位可用才用槽位」：槽位内容为空（`null` / `{}` / 空串）**或缺 `jobId`**（无法证明属于本条目标岗位）时，回退主文件 `decision.json`；清槽改为 `unlink` 删除本槽文件，不再写占位，从源头堵住空文件 |
+| 2 | 旧决策误投风险 | 上一轮的非空决策（含旧 `jobId`）留在同序号槽位，新队列落到同一序号就被采用；旧实现只有 `strict_jd_gate` 的岗位错位比对兜底，该开关关闭时无任何防护 | 采用决策前校验 `jobId`：决策里的 `jobId` 与本条目标岗位都非空且不一致时**硬拦截**，打印双方 jobId 与处理建议，不投递、不写记录，退出码 3；该拦截不受 `strict_jd_gate` 影响 |
+| 3 | init 未做跨日代次隔离 | `init` 只重置 `batch_state`、页面状态与 `current_jd`，`decisions/` 与 `current_jd_<N>.json` 序号快照原样留下，新旧状态混杂（26.12.15-d 的 `finalize-artifacts` 默认 `keep`，decisions 本来就保留，所以 init 侧更不能缺） | 新增 `_init_rotate_stale_state()`：把上一轮的 `decisions/` 整目录与 `current_jd*.json`、`decision*.json` 运行快照移入 `archive/init_<时间戳>/`，与当前代次彻底隔离。**永久数据不动**：投递台账 `stream_progress.json`、`decision_audit.jsonl`、投递汇总、`decision_guard.json` 一律保留 |
+| 4 | 无决策可校验却以 0 退出 | `step_decide` 判空后 `return False`，CLI 不看返回值，一律 0 退出，上层把「没投」当「跑完了」 | 该分支改为打印 `FAILED(no_decision)` 并置失败标记，CLI 以退出码 3 退出；旧 jobId 拦截同样以 3 退出。其余失败分支（tab 校验、队列门禁、无效决策值）维持原退出码不变 |
+| 5 | `--extra` 帮助未写负数 | 帮助文本只说「加减投递目标」并给了具体数字示例 | 帮助文本明确「正数追加、负数临时降额、`0` 清除」，示例数字一律用 `X` 占位 |
+
+### 默认行为变化（升级对照）
+
+| 项 | 26.12.15-d 及更早 | 26.12.19-a |
+|---|---|---|
+| 清槽 | `decisions/decision_<N>.json` 被写成 `null`（4 字节占位） | 直接删除本槽文件；`decision.json` 兼容镜像仍按原语义清成 `null`（`decide` 已有回退逻辑，不会遮蔽） |
+| `decide` 读决策 | 槽位文件存在即优先，空就判空返回 | 槽位非空且有 `jobId` 才用槽位；否则回退主文件 |
+| 旧 `jobId` | 仅 `strict_jd_gate` 开启时兜底 | 无条件硬拦截 + 退出码 3 |
+| 无有效决策 | 打印提示，退出码 0 | `FAILED(no_decision)`，退出码 3；槽位与主文件「都不存在」同样适用（26.12.19-b 补齐） |
+| `init` | 不动 `decisions/` 与序号快照 | 整批归档到 `archive/init_<时间戳>/`，多出该归档目录属正常现象 |
+| `--extra` 文案 | 「加减」，带具体数字示例 | 明示支持负数降额，示例用 `X` 占位 |
+
+> 若上一轮确实需要继续复用某条决策，不要在 `init` 之后手工把文件搬回 `decisions/`：直接按 `read` → `write-decision --index N` 重新落盘即可，避免又造出一个跨代文件。
+
+验证：源码树单进程串行全量 `776 passed, 3 skipped`（collected 779，0 失败 / 0 错误，86.81s）。新增 12 条用例：空占位回退（`null` / `{}` 两种形态、缺 `jobId` 不信任槽位）、旧 `jobId` 硬拦截（槽位命中、回退主文件后命中）、无决策 `FAILED` 与非 0 退出（含 CLI 退出码映射的源码锁）、失败标记按次重置、清槽不留占位、init 归档（decisions 与序号快照归位、永久数据保留、连跑两次无残留）；另调整 2 处旧断言（`test_261212_decision_split` 清槽期望由「读回 None」改为「文件不存在」、`test_audit_traceability` 空决策文案由「无决策可校验」改为 `FAILED(no_decision)`）。
+
+### `decide` 前置分支静默成功（26.12.19-b）
+
+26.12.19-a 复审留了 1 条阻塞：无决策必须非 0 退出这条只修了一半。`step_decide` 里有两处会走到「本条没有可用决策」——**后置**一处（读到空决策）已按 `FAILED(no_decision)` + 退出码 3 处理，**前置**一处（槽位文件与主文件都不存在）仍是老写法：打印一行提示就 `return False`，不打失败标记，CLI 照旧 0 退出，上层把「静默没投」当「跑完了」。
+
+这条路径不是理论问题：本版做 init 代次隔离后，`init` 会把 `decision.json` 归档进 `archive/init_<时间戳>/`，归档完成到 `write-decision` 落盘之间只要误跑一次 `decide`，就会正好命中这个前置分支——恰好是最该报错停下的时刻，却什么都不报。
+
+本版把前置分支并入同一口径：
+
+| 项 | 26.12.19-a | 26.12.19-b |
+|---|---|---|
+| 两文件全不存在 | 打印「ERROR: 决策不存在，AI尚未做决策」后 `return False`，退出码 0 | 打印 `FAILED(no_decision)`（含两文件均不存在的说明与处理指引），置失败标记，退出码 3 |
+| 与后置分支文案 | 两套措辞，上层脚本只能识别其中一套 | 统一为 `FAILED(no_decision)`，两种入口同一判据 |
+| 申报一致性 | 文档写「无有效决策退出码 3」，实现只覆盖一半，与申报矛盾 | 实现与 `SKILL.md`、`references/execution-manual.md` 的申报一致 |
+
+补 1 条用例锁死该路径：两文件全不存在时断言 `step_decide` 返回 False、输出含 `FAILED(no_decision)`、旧提示「ERROR: 决策不存在」不再出现、`_decide_exit_code() == 3`。用例放在 `tests/test_261219a_decide_placeholder_and_rotation.py` 的无决策分组内（文件名沿用该批次，便于与同批约束一起复核），**不改动其余任何逻辑**。
+
+现场实测：临时工作目录下两文件均不存在，执行 `--step decide --index 1`，输出 `FAILED(no_decision)` 与「退出码 3」，进程退出码 `3`。
+
+验证：源码树单进程串行全量 `777 passed, 3 skipped`（collected 780，0 失败 / 0 错误）。新增 1 条，其余用例与 26.12.19-a 完全一致。
+
 ### 标题硬排除词表精简（26.12.11-e）
 
 `HARD_EXCLUDE_TITLE` 里「麻将」删除（现在 23 条 → 删后 22 条），与之前删「棋牌」同一口径：通用硬排除不拦买家可能要投的岗，该类行业偏好改用画像 `off_direction_words` 配置。只删「麻将」这一个词，不顺带改其他默认行为。
@@ -233,6 +280,8 @@ python scripts/serial_loop.py --step reset-failed --include-skipped
 | 26.12.15-b | 748 | 745 | 0 / 3 | +16：第一轮 +7（run_lock 释放重试 / 释放彻底失败告警 / `--clear` 失败退出码 4 共 3 条；并发检测正反例、旧槽位清理、pid 复用不误报、新鲜度门槛共 4 条；两组用例补全局状态隔离 fixture，不计用例数），第三轮 +9（自我残留锁接管 / 当前持有不算残留 / 别的活进程仍拦住 / 坏 pid 不误判 共 4 条；白名单覆盖现场文件 / archive 保留永久数据 / clean 只删白名单 / keep 不动 共 4 条；投递台账不得被收尾清掉 1 条） |
 | 26.12.15-c | 767 | 764 | 0 / 3 | +19：拆解打印算术自洽 5 条（已投超基础用原始 extra / 未超基础用基础 / 无配额只报基础 / 台账被手改退化为不摆公式 / 负配额照实打）+ 配额留痕与兼容 4 条（存储值与原始值并存 / 原始值缺省等于存储值 / 老文件无 `extra_raw` 回退 / 跨天失效与 0 清除）+ 补记 skipped 回收 5 条（默认不清 / `--include-skipped` 清回候选并归档 / 有真实结果时不误移 processed / 无 skipped 时空跑 / CLI 暴露参数）+ 文档口径守卫 4 条（禁旧「实现一致」口径 / 必须有「示例数字不是上限」与 150 硬顶 / 旧具体数字不得复现 / `--include-skipped` 与 processed 副作用必须入档） |
 | 26.12.15-d | 767 | 764 | 0 / 3 | +0：仅文档与编码，无代码变更。`references/execution-manual.md` 命令表 `--extra` 后的写死数字 → `X` 占位并补「不是上限」注；`SKILL.md` 去 BOM（首字节恢复 `---`）。用例总数与 26.12.15-c 持平 |
+| 26.12.19-a | 779 | 776 | 0 / 3 | +12：空占位回退 3 条（`null` 占位回退主文件 / `{}` 同 / 槽位缺 `jobId` 不信任）+ 旧 `jobId` 硬拦截 2 条（槽位命中 / 回退主文件后命中）+ 无决策非 0 退出 3 条（`FAILED(no_decision)` 标记 / CLI 退出码映射源码锁 / 失败标记按次重置）+ 清槽不留占位 1 条 + init 代次隔离 3 条（归档 decisions 与序号快照 / 永久数据保留 / 连跑两次无残留）；另调整 2 处旧断言 |
+| 26.12.19-b | 780 | 777 | 0 / 3 | +1：槽位与主文件全不存在时也必须 `FAILED(no_decision)` + 退出码 3（`step_decide` 前置分支补齐，原实现静默 0 退出）。除该前置分支与文档外无逻辑变更 |
 
 26.12.15-a/b 的数字均为**单个 pytest 进程串行跑完**的结果（`python -m pytest tests -q`，约 4.5 分钟）。跑之前请注意三件事，否则结论不可信：
 

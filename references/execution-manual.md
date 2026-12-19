@@ -40,13 +40,13 @@ python <SKILL_DIR>/scripts/env_check.py
 
 | 步骤 | 命令 | 作用 |
 |---|---|---|
-| init | `serial_loop.py --step init` | 授权门禁检查、检查 WebBridge、导航推荐页、重置状态 |
-| init --extra | `serial_loop.py --step init --extra X` | 只给今天临时加减投递目标（写 `daily_quota.json`，次日自动失效；`--extra 0` 清除），**不改 `user_profile.json`**。`X` 换成你自己的数字，示例里的数字不是上限 |
+| init | `serial_loop.py --step init` | 授权门禁检查、检查 WebBridge、导航推荐页、重置状态；**并按代次隔离**：上一轮残留的 `decisions/` 与 `current_jd_<N>.json` 序号快照整批移入 `archive/init_<时间戳>/`，避免新队列命中同序号的旧决策。投递台账、历史记录、汇总等永久数据不动 |
+| init --extra | `serial_loop.py --step init --extra X` | 只给今天临时加减投递目标（写 `daily_quota.json`，次日自动失效）。`X` 用正数表示追加份数，**用负数表示临时降额**（`-X`，从当日目标里扣掉 X 份），传 `0` 表示清除临时额度；**不改 `user_profile.json`**。`X` 换成你自己的数字，示例里的数字不是上限 |
 | next-batch | `serial_loop.py --step next-batch` | 滚动加载一批约 50 条岗位，追加到缓存 |
 | build-queue | `serial_loop.py --step build-queue` | 生成与当前页面等长同序的 `jd_to_read.json`（规则层自动初筛 + 索引对齐 + 关键词产出比体检） |
 | read | `serial_loop.py --step read --index N` | 读取第 N 条 JD 到 `current_jd.json` |
 | read 批量 | `serial_loop.py --step read --indices 1,3,5` | 一次读多条，逐条落盘 `current_jd_<N>.json`（投递前核对优先认该文件，避免被下一条覆盖） |
-| decide | `serial_loop.py --step decide --index N` | 执行上一步决策：投递并检查目标 |
+| decide | `serial_loop.py --step decide --index N` | 执行上一步决策：投递并检查目标。无可校验决策（含槽位文件与主文件都不存在、或两者都为空）、或决策的 `jobId` 与本条目标岗位不一致时**以退出码 3 失败退出**、不投递，上层不得当作已完成 |
 | write-decision | `serial_loop.py --step write-decision --index N --decision APPROVE --reason "理由"` | 按索引落盘决策到 `decisions/decision_<N>.json`（`--index` 不传则回退进度文件当前索引；批量预写须显式 `--index N`） |
 | evolve | `serial_loop.py --step evolve` | 评估结果，取下一个搜索关键词 |
 | navigate-search | `serial_loop.py --step navigate-search --keyword "词"` | 按关键词搜索导航 |
@@ -167,7 +167,7 @@ read 阶段有两类**不读 JD 的自动跳过**（均直接写 `decision.json=
 python scripts/serial_loop.py --step write-decision --index N --decision APPROVE --reason "文旅项目运营，12-18K，杭州，方向匹配"
 ```
 
-`--index N`：决策按索引落盘到 `decisions/decision_<N>.json`（`decision.json` 仅保留兼容镜像），批量预写多条决策时**必须显式传 `--index`**，否则会互相覆盖；不传则回退进度文件当前索引。`decide` 按索引优先读对应文件。
+`--index N`：决策按索引落盘到 `decisions/decision_<N>.json`（`decision.json` 仅保留兼容镜像），批量预写多条决策时**必须显式传 `--index`**，否则会互相覆盖；不传则回退进度文件当前索引。`decide` 按索引优先读对应文件；但该文件为空（`null` / `{}` 占位）或**缺 `jobId`** 时视为无效残留，自动退回主文件 `decision.json` 读取，不会因为空占位文件而误判「无决策」；决策里的 `jobId` 若与本条目标岗位不一致，直接拦截报错并以退出码 3 退出，不投递。槽位文件与主文件**都不存在**时同样按「无有效决策」处理：打印 `FAILED(no_decision)` 并以退出码 3 退出——这正好覆盖 `init` 把 `decision.json` 归档之后、`write-decision` 落盘之前误跑 `decide` 的状态，此时必须先 `read --index N` 再 `write-decision --index N`，不能把这条失败当成跑完。
 
 **3b-3. 手写兜底（仅 CLI 不可用时）** —— 整块覆写 `decision.json`：
 

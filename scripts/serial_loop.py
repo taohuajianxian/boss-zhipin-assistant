@@ -90,6 +90,24 @@ _DECISION_VALID_VALUES = ('APPROVE', 'REJECT', 'NEED_JD')
 
 _DECISION_DUMP_ERRORS = {'count': 0, 'last': ''}
 
+_DECIDE_FAILURE = {'code': 0, 'kind': ''}
+
+
+def _decide_mark_failed(kind, code=3):
+
+    _DECIDE_FAILURE['kind'] = str(kind)
+    _DECIDE_FAILURE['code'] = int(code or 3)
+
+
+def _decide_reset_failure():
+    _DECIDE_FAILURE['kind'] = ''
+    _DECIDE_FAILURE['code'] = 0
+
+
+def _decide_exit_code():
+
+    return int(_DECIDE_FAILURE.get('code') or 0)
+
 
 def _assert_decision_payload(index, data):
 
@@ -253,7 +271,13 @@ def _clear_decision_file(index=None):
     if isinstance(index, int) and index > 0:
         _p = _decision_path(index)
         if os.path.exists(_p):
-            _safe_clear(_p)
+
+
+
+            try:
+                os.unlink(_p)
+            except OSError:
+                _safe_clear(_p)
 
 
 def _prefer_full_company(surface_company, jd_data):
@@ -1106,6 +1130,75 @@ def _format_target_breakdown(base, done, extra_raw, total):
     ]
 
 
+_INIT_ROTATE_KEEP = {'decision_guard.json', 'stream_progress.json'}
+
+
+def _init_rotate_stale_state():
+
+
+
+
+
+
+    import shutil
+    import time as _time
+
+    _dd = globals().get('DECISION_DIR') or os.path.join(WORK_DIR, 'decisions')
+    _stamp = _time.strftime('%Y%m%d-%H%M%S')
+    _dest = os.path.join(WORK_DIR, 'archive', 'init_{0}'.format(_stamp))
+    moved_dec = 0
+    moved_snap = 0
+    try:
+        os.makedirs(_dest, exist_ok=True)
+    except Exception as _e:
+        print(f"[初始化] ⚠ 代次隔离归档目录创建失败，本轮不做搬移: {_e}")
+        return 0, 0
+
+
+    try:
+        if os.path.isdir(_dd):
+            _names = [n for n in sorted(os.listdir(_dd))
+                      if os.path.isfile(os.path.join(_dd, n))]
+            if _names:
+                _tgt = os.path.join(_dest, 'decisions')
+                os.makedirs(_tgt, exist_ok=True)
+                for _n in _names:
+                    try:
+                        shutil.move(os.path.join(_dd, _n), os.path.join(_tgt, _n))
+                        moved_dec += 1
+                    except Exception:
+                        continue
+    except Exception as _e:
+        print(f"[初始化] ⚠ decisions 目录归档异常: {_e}")
+
+
+    try:
+        _snaps = []
+        if os.path.isdir(WORK_DIR):
+            for _n in sorted(os.listdir(WORK_DIR)):
+                _lower = _n.lower()
+                if not _lower.endswith('.json') or _n in _INIT_ROTATE_KEEP:
+                    continue
+                if _lower.startswith('decision') or _lower.startswith('current_jd'):
+                    if os.path.isfile(os.path.join(WORK_DIR, _n)):
+                        _snaps.append(_n)
+        for _n in _snaps:
+            try:
+                shutil.move(os.path.join(WORK_DIR, _n), os.path.join(_dest, _n))
+                moved_snap += 1
+            except Exception:
+                continue
+    except Exception as _e:
+        print(f"[初始化] ⚠ 运行快照归档异常: {_e}")
+
+    if moved_dec or moved_snap:
+        print(f"[初始化] 代次隔离: 已归档上一轮决策 {moved_dec} 个、运行快照 {moved_snap} 个 → {_dest}")
+        print("[初始化] 投递台账 / 审计 / 汇总等永久数据未做任何搬移")
+    else:
+        print("[初始化] 代次隔离: 无上一轮决策与运行快照残留")
+    return moved_dec, moved_snap
+
+
 def step_init(city_code=_PROFILE_CITY):
 
 
@@ -1167,6 +1260,9 @@ def step_init(city_code=_PROFILE_CITY):
 
     reset_state()
     reset_page_state()
+
+
+    _init_rotate_stale_state()
 
 
     _safe_clear(SERIAL_PROGRESS)
@@ -3596,6 +3692,8 @@ def _jd_evidence_block(index):
 
 def step_decide(index):
 
+    _decide_reset_failure()
+
 
 
 
@@ -3614,8 +3712,13 @@ def step_decide(index):
 
     _dpath = _decision_path(index) if isinstance(index, int) and index > 0 else None
     if not (_dpath and os.path.exists(_dpath)) and not os.path.exists(DECISION_FILE):
-        print("ERROR: 决策不存在，AI尚未做决策")
-        print("★ AI请先 read --index N 阅读本条 JD，再 write-decision --index N 落决策")
+
+
+
+        print(f"[串行] ✗ FAILED(no_decision)：decision.json 与 decisions/decision_{index}.json "
+              f"均不存在，本条不写审计、不投递（退出码 3）")
+        print(f"[串行] · 处理: 先 --step read --index {index}，再 --step write-decision --index {index} 显式落一条决策")
+        _decide_mark_failed('no_decision')
         return False
 
 
@@ -3663,12 +3766,43 @@ def step_decide(index):
 
 
 
-    if _dpath and os.path.exists(_dpath):
-        decision_data = atomic_load_json(_dpath, default={}, label="decision_n") or {}
+
+
+
+    _per_exists = bool(_dpath and os.path.exists(_dpath))
+    _per_data = {}
+    if _per_exists:
+        _per_raw = atomic_load_json(_dpath, default={}, label="decision_n")
+        _per_data = _per_raw if isinstance(_per_raw, dict) else {}
+    _mirror_data = atomic_load_json(DECISION_FILE, default={}, label="decision")
+    if not isinstance(_mirror_data, dict):
+        _mirror_data = {}
+    _dec_source = 'decisions/decision_{0}.json'.format(index)
+
+
+    _per_jid = str(_per_data.get('jobId', '') or '').strip() if _per_data else ''
+    _per_usable = bool(_per_data) and bool(_per_jid)
+    if _per_usable:
+        decision_data = _per_data
+    elif _mirror_data:
+        decision_data = _mirror_data
+        _dec_source = 'decision.json'
+        if _per_exists:
+            _why = '为空占位（上一轮清槽残留）' if not _per_data else '缺少 jobId（无法确认属于本条目标岗位）'
+            print(f"[串行] ⚠ decisions/decision_{index}.json {_why}，本条决策回退到主文件 decision.json")
     else:
-        decision_data = atomic_load_json(DECISION_FILE, default={}, label="decision")
-    if not isinstance(decision_data, dict):
         decision_data = {}
+
+
+
+    _dec_jid = str(decision_data.get('jobId', '') or '').strip()
+    if _dec_jid and _tgt_jid and _dec_jid != _tgt_jid:
+        print(f"[串行] ✗ 拦截：{_dec_source} 中的决策 jobId 与本条目标岗位不一致，不采用、不投递")
+        print(f"[串行] · 决策 jobId={_dec_jid[:12]} | 第 {index} 条目标 jobId={_tgt_jid[:12]}")
+        print(f"[串行] · 这是上一轮或别的岗位的残留决策；请先 --step read --index {index}，"
+              f"再 --step write-decision --index {index} 写本岗位的新决策")
+        _decide_mark_failed('stale_decision')
+        return False
 
 
 
@@ -3677,8 +3811,10 @@ def step_decide(index):
 
 
     if not decision_data:
-        print("[串行] ⚠ decision.json 内容为空（null / {}），本轮无决策可校验：不写审计、不投递")
-        print("[串行] · 处理: 让 AI 重新写入 decision.json，或用 --step write-decision 显式落一条决策")
+        print(f"[串行] ✗ FAILED(no_decision)：decision.json 与 decisions/decision_{index}.json "
+              f"都没有有效决策，本条不写审计、不投递（退出码 3）")
+        print(f"[串行] · 处理: 先 --step read --index {index}，再 --step write-decision --index {index} 显式落一条决策")
+        _decide_mark_failed('no_decision')
         return False
 
     decision = decision_data.get('decision', '').upper()
@@ -4939,7 +5075,9 @@ def main():
     parser.add_argument("--indices", default="",
                         help="read：一次读多条，如 1,3,5；每条落盘 current_jd_<N>.json 并只打印摘要")
     parser.add_argument("--extra", type=int, default=None,
-                        help="init：今天临时加减投递目标（如 +11 传 11，0 传 0 清除）；不改 user_profile.json")
+                        help="init：今天临时加减投递目标。加份传正数（X 表示份数，示例数字不代表上限）；"
+                             "临时降额传负数（-X 表示减掉的份数）；传 0 表示清除临时额度。"
+                             "只影响当日，不改 user_profile.json")
     parser.add_argument("--finalize-artifacts", default='keep', dest='finalize_artifacts',
                         choices=list(ARTIFACT_FINALIZE_MODES),
                         help="运行中间产物收尾：keep=保留现状(默认，与旧行为一致)；"
@@ -5078,7 +5216,15 @@ def main():
             if args.index < 1:
                 print("ERROR: --index 必须 >= 1")
                 sys.exit(1)
-            step_decide(args.index)
+            _decide_ok = step_decide(args.index)
+
+
+            _fail_code = _decide_exit_code()
+            if _fail_code:
+                print(f"[串行] ✗ decide 未完成（{_DECIDE_FAILURE.get('kind') or 'unknown'}），退出码 {_fail_code}")
+                sys.exit(_fail_code)
+
+            _ = _decide_ok
 
         elif args.step == 'evolve':
             step_evolve(args.city, force=getattr(args, 'force', False))
