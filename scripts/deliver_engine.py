@@ -507,32 +507,100 @@ def finalize_delivery_status(status, detail, block_present, block_text, close_ho
     )
 
 
+
+
+
+
+
+
+
+
+
+
+_FATAL_PAGE_TEXT_LIMIT = 3000
+_FATAL_DIALOG_TEXT_LIMIT = 1500
+_FATAL_DIALOG_TEXT_MAX_LEN = 600
+
+_FATAL_DIALOG_SELECTORS = (
+    '.dialog-wrap, .dialog-container, .greet-pop, .layer-dialog, '
+    '.modal, .toast, .message, .ant-message, .ant-modal, '
+    '.dialog-body, .dialog-content, .pop-content, .tips-content, '
+    '.zp-start-chat-block-dialog, [class*="chat-block-dialog"]'
+)
+
+_FATAL_TEXT_PROBE_JS = """
+(function(){
+    var sels = '%s';
+    var out = {dialogs: [], body: ''};
+    var nodes = document.querySelectorAll(sels);
+    for (var i = 0; i < nodes.length; i++) {
+        var d = nodes[i];
+        var rect = d.getBoundingClientRect();
+        var style = window.getComputedStyle(d);
+        if (rect.width > 0 && rect.height > 0 && style.display !== 'none') {
+            var t = (d.innerText || '').trim();
+            if (t) out.dialogs.push(t.substring(0, %d));
+        }
+    }
+    out.body = (document.body.innerText || '').substring(0, %d);
+    return JSON.stringify(out);
+})()
+""" % (_FATAL_DIALOG_SELECTORS, _FATAL_DIALOG_TEXT_MAX_LEN, _FATAL_PAGE_TEXT_LIMIT)
+
+
+_DAILY_LIMIT_DIALOG_HINTS = tuple(FATAL_PATTERNS) + tuple(COMM_LIMIT_PATTERNS)
+
+
+def _is_daily_limit_text(text):
+
+    t = text or ""
+    if re.search(r'您今天已与\s*\d+\s*(?:/\s*\d+\s*)?位', t):
+        return True
+    return any(k and k in t for k in _DAILY_LIMIT_DIALOG_HINTS)
+
+
+def _compose_fatal_text(raw):
+
+
+
+
+
+    text = raw or ""
+    parsed = None
+    if text.lstrip().startswith("{"):
+        try:
+            _obj = json.loads(text)
+        except (ValueError, TypeError):
+            _obj = None
+        if isinstance(_obj, dict) and ("dialogs" in _obj or "body" in _obj):
+            parsed = _obj
+    if parsed is None:
+        return text[: _FATAL_PAGE_TEXT_LIMIT]
+
+    _seen = set()
+    _parts = []
+    for _item in (parsed.get("dialogs") or []):
+        _s = str(_item or "").strip()
+        if not _s or _s in _seen:
+            continue
+        _seen.add(_s)
+        _parts.append(_s)
+    dialog_text = "\n".join(_parts)[: _FATAL_DIALOG_TEXT_LIMIT]
+    body_text = str(parsed.get("body") or "").strip()
+
+    _sep = 1 if dialog_text and body_text else 0
+    body_budget = max(0, _FATAL_PAGE_TEXT_LIMIT - len(dialog_text) - _sep)
+    body_text = body_text[:body_budget] if body_budget > 0 else ""
+    return "\n".join(x for x in (dialog_text, body_text) if x)
+
+
 def _check_fatal_patterns():
 
 
 
 
 
-    page_text = evaluate("""
-    (function(){
-        var texts = [];
-        texts.push(document.body.innerText || '');
-        var dialogs = document.querySelectorAll(
-            '.dialog-wrap, .dialog-container, .greet-pop, .layer-dialog, ' +
-            '.modal, .toast, .message, .ant-message, .ant-modal, ' +
-            '.dialog-body, .dialog-content, .pop-content, .tips-content'
-        );
-        for (var i = 0; i < dialogs.length; i++) {
-            var d = dialogs[i];
-            var rect = d.getBoundingClientRect();
-            var style = window.getComputedStyle(d);
-            if (rect.width > 0 && rect.height > 0 && style.display !== 'none') {
-                texts.push(d.innerText || '');
-            }
-        }
-        return texts.join('\\n').substring(0, 3000);
-    })()
-    """) or ""
+    page_text = _compose_fatal_text(evaluate(_FATAL_TEXT_PROBE_JS) or "")
 
     current_url = evaluate("window.location.href") or ""
     _url_low = current_url.lower()
@@ -551,8 +619,10 @@ def _check_fatal_patterns():
 
 
 
+
+
     _block_present, _block_text = chat_block_state()
-    if _block_present:
+    if _block_present and not _is_daily_limit_text(_block_text):
         return 'profile_mismatch', f"平台判定画像不适配(chat-block-dialog): {_block_text[:60]}"
     _mismatch = detect_profile_mismatch(page_text)
     if _mismatch:

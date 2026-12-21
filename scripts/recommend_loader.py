@@ -75,7 +75,11 @@ MAX_SCROLLS_PER_BATCH = 8
 RENDER_WAIT = 3
 
 
-MAX_TOTAL_SCROLLS = 200
+
+
+MAX_TOTAL_SCROLLS = 450
+SCROLL_BUDGET_STEP = 50
+SCROLL_BUDGET_MAX_EXTRA = 150
 STABLE_THRESHOLD = 4
 
 
@@ -90,6 +94,16 @@ def _pool_target():
         return RECOMMEND_POOL_TARGET
 
 
+def _scroll_cap():
+
+    try:
+        _extra = int((_state or {}).get("scroll_budget_extra") or 0)
+    except (TypeError, ValueError):
+        _extra = 0
+    _extra = max(0, min(_extra, SCROLL_BUDGET_MAX_EXTRA))
+    return MAX_TOTAL_SCROLLS + _extra
+
+
 
 
 BATCH_STATE_FILE = os.path.join(WORK_DIR, "batch_state.json")
@@ -102,6 +116,7 @@ _state = {
     "total_cards": 0,
     "total_extracted": 0,
     "total_scrolls": 0,
+    "scroll_budget_extra": 0,
     "exhausted": False,
     "exhaust_reason": "",
     "batch_num": 0,
@@ -207,8 +222,8 @@ def _force_load_pool(max_rounds=8):
 
     gained = 0
     for i in range(max_rounds):
-        if _state["total_scrolls"] >= MAX_TOTAL_SCROLLS:
-            print(f"[分批] 强化加载中止：已达滚动上限 {MAX_TOTAL_SCROLLS} 次")
+        if _state["total_scrolls"] >= _scroll_cap():
+            print(f"[分批] 强化加载中止：已达滚动上限 {_scroll_cap()} 次")
             break
         scroll_page()
         _state["total_scrolls"] += 1
@@ -483,34 +498,48 @@ def scroll_next_batch(cache_file="surface_cache.json"):
           f"（第{_state.get('page_num', 1)}页, 页内偏移{from_index}）")
     print(f"[分批] 目标: 新增 {BATCH_SIZE} 条 (最多滚动 {MAX_SCROLLS_PER_BATCH} 次)")
     print(f"[分批] 累计进度: 已提取{_state['total_extracted']}条, 已滚动{_state['total_scrolls']}次"
-          f"/{MAX_TOTAL_SCROLLS}次上限(还可滑{max(0, MAX_TOTAL_SCROLLS - _state['total_scrolls'])}次)")
+          f"/{_scroll_cap()}次上限(还可滑{max(0, _scroll_cap() - _state['total_scrolls'])}次)")
 
     stable_count = 0
     batch_scrolls = 0
 
     while batch_scrolls < MAX_SCROLLS_PER_BATCH:
 
-        if _state["total_scrolls"] >= MAX_TOTAL_SCROLLS:
-            if int(_state["total_cards"] or 0) < _pool_target():
-                _cur = int(_state["total_cards"] or 0)
-                print(f"[分批] ⛔ 滚动预算用尽，但池容量仅 {_cur}/{_pool_target()}，"
-                      f"不判穷尽、不允许换关键词；请检查页面是否掉登录或渲染异常")
+        if _state["total_scrolls"] >= _scroll_cap():
+            _cur = int(_state["total_cards"] or 0)
+            if _cur < _pool_target():
+                _cap = _scroll_cap()
+                if _cap < MAX_TOTAL_SCROLLS + SCROLL_BUDGET_MAX_EXTRA:
+
+                    _state["scroll_budget_extra"] = int(_state.get("scroll_budget_extra") or 0) + SCROLL_BUDGET_STEP
+                    _new_cap = _scroll_cap()
+                    print(f"[分批] 滚动预算用尽({_cap}次)但池仅 {_cur}/{_pool_target()}："
+                          f"自动续期 +{SCROLL_BUDGET_STEP} → 新上限 {_new_cap} 次，继续加载")
+                    _save_state()
+                else:
+                    print(f"[分批] ⛔ 滚动预算用尽且续期到顶({_cap}次)，池容量 {_cur}/{_pool_target()}，"
+                          f"不判穷尽、不允许换关键词")
+                    print("[分批] ★ 恢复路径（脚本不自行刷新页面）:")
+                    print("[分批]   1) 确认推荐页已登录、渲染正常，人工把页面滚回顶部")
+                    print("[分批]   2) --step next-batch 继续加载")
+                    print(f"[分批]   3) 若确认池子确实到底，直接 --step build-queue 用现有 {_cur} 条建队继续投")
+                    _save_state()
+                    return {
+                        "batch_num": batch_num,
+                        "new_jobs": [],
+                        "new_count": 0,
+                        "total_extracted": _state["total_extracted"],
+                        "total_cards": _cur,
+                        "exhausted": False,
+                        "exhaust_reason": "",
+                        "error": f"scroll_budget_exhausted: {_cur}/{_pool_target()} (cap={_cap})",
+                    }
+            if _state["total_scrolls"] >= _scroll_cap():
+                _state["exhausted"] = True
+                _state["exhaust_reason"] = f"达到全局滚动上限{_scroll_cap()}次"
+                print(f"[分批] {_state['exhaust_reason']}")
                 _save_state()
-                return {
-                    "batch_num": batch_num,
-                    "new_jobs": [],
-                    "new_count": 0,
-                    "total_extracted": _state["total_extracted"],
-                    "total_cards": _cur,
-                    "exhausted": False,
-                    "exhaust_reason": "",
-                    "error": f"scroll_budget_exhausted: {_cur}/{_pool_target()}",
-                }
-            _state["exhausted"] = True
-            _state["exhaust_reason"] = f"达到全局滚动上限{MAX_TOTAL_SCROLLS}次"
-            print(f"[分批] {_state['exhaust_reason']}")
-            _save_state()
-            break
+                break
 
 
         if _check_end_marker():
@@ -729,6 +758,7 @@ def reset_state():
         "total_cards": 0,
         "total_extracted": 0,
         "total_scrolls": 0,
+        "scroll_budget_extra": 0,
         "exhausted": False,
         "exhaust_reason": "",
         "batch_num": 0,

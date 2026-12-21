@@ -2,11 +2,11 @@
 name: boss-zhipin-deliver
 slug: boss-zhipin-assistant
 displayName: BOSS直聘自动化投递
-version: "26.12.19-b"
+version: "26.12.21-d"
 description: BOSS直聘自动化投递技能。在已登录的 Chrome 上接管职位搜索与推荐页，按你填写的求职方向、城市、薪资下限与岗位画像逐条读取 JD 并做语义判断，符合的自动投递并跟踪结果，结束时生成 HTML 投递汇总。浏览器操作依赖 Kimi WebBridge（端口 10086），全程固定在本会话独立标签页（按标签页 ID 绑定、读 JD 与每次投递前校验落点、多余 BOSS 标签页自动清理），不抢占你正在看的页面。
 summary: BOSS直聘自动化投递：在你已登录的 Chrome 上按求职方向、城市、薪资下限与岗位画像逐条读取 JD 做语义判断，符合的自动投递并跟踪结果，结束时生成 HTML 投递汇总。全程固定独立标签页并校验落点，不抢占你正在看的页面。
 metadata:
-version: "26.12.19-b"
+version: "26.12.21-d"
 ---
 
 # BOSS直聘自动化投递 Skill
@@ -70,11 +70,13 @@ python scripts/serial_loop.py --step init --extra X   # 今天临时加 X 份目
 python scripts/serial_loop.py --step next-batch    # 加载一批岗位 + 重建页面窗口
 python scripts/serial_loop.py --step build-queue   # 生成与页面等长同序的队列（规则层自动初筛 + 产出比体检）
 python scripts/serial_loop.py --step read --index N    # 读第 N 条 JD
-python scripts/serial_loop.py --step read --indices 1,3,5  # 一次读多条：分别落盘 current_jd_<N>.json
+python scripts/serial_loop.py --step read --indices 1,3,5  # 一次读多条（最多 5 条）：分别落盘 current_jd_<N>.json，读完立刻逐条写判断
 python scripts/serial_loop.py --step decide --index N  # 投或不投
 python scripts/serial_loop.py --step evolve        # 换关键词继续
 python scripts/serial_loop.py --step finish        # 生成投递汇总.html
 python scripts/serial_loop.py --step reset-failed  # 清掉可重试失败，让这些岗位重新进候选
+python scripts/serial_loop.py --step orphan-scan   # 盘点「已批未投成功」的孤儿岗位并给出补投入口
+python scripts/serial_loop.py --step rebind --job-id <jobId>  # 按 jobId 在当前队列重新定位，用于补投
 python scripts/serial_loop.py --step finalize --finalize-artifacts archive  # 单独收尾：归档本次运行中间产物
 ```
 
@@ -84,10 +86,11 @@ python scripts/serial_loop.py --step finalize --finalize-artifacts archive  # �
 
 | 参数 | 取值 | 说明 |
 |---|---|---|
-| `--step` | `init` / `next-batch` / `build-queue` / `read` / `decide` / `write-decision` / `evolve` / `finish` / `finalize` / `reset-failed` / `probe` / `status` | 必填，指定本次要跑的步骤 |
+| `--step` | `init` / `next-batch` / `build-queue` / `read` / `decide` / `write-decision` / `evolve` / `finish` / `finalize` / `reset-failed` / `probe` / `orphan-scan` / `rebind` / `status` | 必填，指定本次要跑的步骤。`orphan-scan` 只读盘点「已决策 APPROVE 但投递未成功」的岗位；`rebind` 按 `--job-id` 在当前队列重新定位这些岗位，输出可直接执行的补投命令 |
 | `--index` | 整数 | 目标岗位在队列中的序号（与页面卡片位一致） |
-| `--indices` | `1,3,5` | 批量读多条 JD，逐条落盘 `current_jd_<N>.json` |
+| `--indices` | `1,3,5` | 批量读多条 JD，**一次最多 5 条**；超限直接拒绝执行（不读取任何一条、不做静默截断，退出码非 0）并打印建议批次，逐条落盘 `current_jd_<N>.json`；读完一批立刻逐条写判断，写完再读下一批 |
 | `--decision` | `APPROVE` / `REJECT` | 配合 `--step write-decision` 显式写决策 |
+| `--job-id` | 岗位标识（形如 `jid_xxx`） | 配合 `--step write-decision` 显式声明本条目标岗位；与队列第 N 条指向的岗位不一致时拒绝落盘并给出提示，省略时由队列第 N 条自动回填（26.12.21-b 起岗位身份只认队列，`current_jd_<N>.json` 只当阅读缓存） |
 | `--extra` | 整数（可为 0） | **今日临时配额**。生效日目标 = 基础日目标 + 本配额；今日已投超过基础目标时，追加量叠加在今日已投之上（等价 `max(基础日目标, 今日已投) + N`，不重复补投已完成部分）。写入 `daily_quota.json`（同时记录用户原始输入值，仅供打印拆解），不改 `user_profile.json`，跨天自动失效；传 `0` 表示清除当日临时配额 |
 | `--include-terminal` | 开关 | 配合 `--step reset-failed`，把终止态失败也一起清回候选 |
 | `--include-skipped` | 开关 | 配合 `--step reset-failed`，把**停机补记的 `skipped`**（日目标达成时本轮未处理的剩余岗位）清回候选：从 `results` 归档进 `failed_archive_*.json`，并从 `progress.processed` 移除，这些岗位重新可被选中。不加该开关时 `skipped` 一条不动（对账口径不变） |
@@ -106,6 +109,13 @@ python scripts/serial_loop.py --step finalize --finalize-artifacts archive  # �
 
 > **文档里的所有数字都只是占位示例，不是投递上限。** 每日真正的硬顶是你的账户额度（150 份）。`daily_target` 是「每天想投多少」的期望值，任何示例数字都不构成上限；看到示例里的数字不要当成到顶信号提前停，要停也只在命中真实硬顶或沟通额度用尽时停。
 
+### 批量读的硬规矩（26.12.21-d）
+
+- **一次最多 5 条**：`--indices` 超过 5 条直接拒绝执行（不读取任何一条、不做静默截断），并打印建议批次。要读更多就分批。
+- **读完立刻逐条写判断**：每读完一批，马上对本批每条 `--step write-decision --index N`，写完再读下一批。不要「先读十几条再一起判断」。
+- **记不清就回读原文**：写判断前若记不清某条细节（薪资区间、方向要求、排除项），必须回读该条落盘的 `current_jd_<N>.json` 原文，禁止凭压缩后的会话记忆下判断——记忆里的条件一旦串条，决策就批到别的岗位上。
+- **全局快照已退场**：`read` 只落 `current_jd_<N>.json`，工作目录里不再生成也不再读取「最近一条」的全局快照；岗位身份只认 `jd_to_read.json` 第 N 条。
+
 ### 运行中间产物收尾（26.12.15-a）
 
 `--step finish`（以及单独 `--step finalize`）支持在停机后统一处理本次运行的中间产物，由 `--finalize-artifacts` 控制，**默认 `keep` 保持原有行为不变**：
@@ -116,7 +126,7 @@ python scripts/serial_loop.py --step finalize --finalize-artifacts archive  # �
 | `archive` | 把白名单产物整体移到 `_archive/run_<YYYYmmdd_HHMMSS>/` | 想净目录、又不想丢现场 |
 | `clean` | 把白名单产物直接删除 | 确认无需复盘，只要汇总页 |
 
-白名单：`current_jd.json` 与 `current_jd_*.json`（岗位快照）、`decisions/`（`decision_<N>.json` 决策槽）、`decision.json`（决策镜像）、决策配套的临时快照（形如 `decision_*_<N>.json`）、截图取证目录，以及运行现场文件 `jd_to_read.json`（待读队列快照）、`page_window.json` / `page_state.json` / `page_probe.json`（页签与落点）、`read_log.json`、`decision_last.json`（上次决策回放）、`decision_guard.json`、`no_new_streak.json`、`batch_state.json`（26.12.15-b 补齐，见后文第三轮复核）。永久数据不在收尾范围内：`stream_progress.json`（**投递主台账**，`stats_core` 的投递真源，清掉等于把已投记录与当日目标进度一起归零，下一轮会重投同一批岗位）、`decision_audit.jsonl`、`serial_progress.json`、`recent_results.json`、`投递汇总.html` 一律保留；跨轮缓存 `surface_cache.json` 也不收（删了要重建，不影响结论）。
+白名单：`current_jd_*.json`（按序号落的岗位阅读快照）、`decisions/`（`decision_<N>.json` 决策槽）、`decision.json`（决策镜像）、决策配套的临时快照（形如 `decision_*_<N>.json`）、截图取证目录，以及运行现场文件 `jd_to_read.json`（待读队列快照）、`page_window.json` / `page_state.json` / `page_probe.json`（页签与落点）、`read_log.json`、`decision_last.json`（上次决策回放）、`decision_guard.json`、`no_new_streak.json`、`batch_state.json`（26.12.15-b 补齐，见后文第三轮复核）。永久数据不在收尾范围内：`stream_progress.json`（**投递主台账**，`stats_core` 的投递真源，清掉等于把已投记录与当日目标进度一起归零，下一轮会重投同一批岗位）、`decision_audit.jsonl`、`serial_progress.json`、`recent_results.json`、`投递汇总.html` 一律保留；跨轮缓存 `surface_cache.json` 也不收（删了要重建，不影响结论）。
 
 > 注意：停机时**先补记再收尾**——`target_reached` 停机路径上，本轮未处理的剩余岗位会以 `skipped`（未投递）补记进 `serial_progress.json` 的 results，因此归档/清理不会把这些「已经该算跳过」的岗位信息一起丢掉。
 >
@@ -249,6 +259,72 @@ python scripts/serial_loop.py --step reset-failed --include-skipped
 
 验证：源码树单进程串行全量 `777 passed, 3 skipped`（collected 780，0 失败 / 0 错误）。新增 1 条，其余用例与 26.12.19-a 完全一致。
 
+### 决策写入 jobId 错配（26.12.20-a）
+
+> 本版确立的三处回退顺序已于 26.12.21-b 收敛为「队列单源」，`current_jd_<N>.json` 降级为阅读缓存，详见下一节。
+
+现场表现：先 `read --indices 1,3,5` 一次读多条 JD，再逐条 `write-decision --index 1`、`--index 3`、`--index 5`。批量读会把全局快照 `current_jd.json` 覆盖成**最后一条**岗位（本例是第 5 条），而 `write-decision` 在决策里没有 jobId 时只从这份全局快照回填——于是第 1 条决策被写上了第 5 条的 jobId。落盘成功、没有任何报错，`decisions/decision_1.json` 看起来也完全正常。（26.12.21-d 起这个全局快照已彻底移除，本条 JD 只落 `current_jd_<N>.json` 并只按序号取用，这类串条从结构上不再可能。）
+
+后果分两层：`decide` 阶段按 jobId 与本条目标比对，直接按「岗位错位」拒投，本轮少投；更麻烦的是决策文件里躺着别人的 jobId，事后按文件核对会得出与事实相反的结论。**本版修的就是这个回填与校验，不改投递判定口径。**
+
+| # | 根因 | 修复 |
+|---|---|---|
+| 1 | 回填优先级错：缺 jobId 时先看全局 `current_jd.json`，从不看本条自己的序号快照 | 回填顺序改为 `current_jd_<N>.json` → 队列第 N 条 → 全局 `current_jd.json`（仅当该文件的 `index` 字段等于当前序号才采用，否则忽略）；26.12.21-d 起全局回退分支与文件本身一并删除，身份只认队列、读取时刻只认本条快照 |
+| 2 | 只回填不校验：回填到什么就写什么 | 落盘前做一致校验：决策 jobId 与本条目标 jobId 都非空且不一致时**拒绝写入**，打印双方 jobId、队列指向与补救做法，退出码 1，且不留半成品决策文件 |
+| 3 | 宿主 AI 明知是哪个岗位也只能靠猜 | 新增 `--job-id`，显式传目标岗位标识即可跳过全部回填；显式值同样参与上面的一致性校验，冲突一样拒写 |
+
+命令行用法：
+
+```
+python scripts/serial_loop.py --step write-decision --index 1 --decision APPROVE --reason "..." --job-id jid_xxx
+```
+
+`--job-id` 可省略：省略时按上表顺序回填，并在落盘前打印回填来源（序号快照 / 队列 / 全局快照），便于当场核对；显式传入时不回填，只校验。
+
+现场实测（临时工作目录，未动已生效目录）：批量读 1、3、5 后执行 `--index 1`，输出「已回填 jobId（来源 current_jd_1.json）: jid_1」并正确落盘；执行 `--index 2 --job-id jid_3`，退出码 `1`，提示「决策 jobId=jid_3 与第 2 条目标不一致（队列第 2 条指向 jid_2）」，`decision_2.json` 未生成。
+
+验证：源码树单进程串行全量 `794 passed`（collected 794，0 失败 / 0 错误 / 0 跳过，62.78s）。新增 14 条用例：批量读后按序号回填仍绑本条、逐条写入不串味、序号快照缺失时回落队列、全局快照仅序号一致才采用、显式 jobId 冲突拒写且不留文件、显式 jobId 匹配正常落盘、兼容镜像仍写、辅助函数边界。除 `scripts/serial_loop.py` 与本文档外无其他改动。
+
+
+### 全局快照退场与批量读上限（26.12.21-d）
+
+**一、全局 `current_jd.json` 彻底移除。** 岗位身份只认 `jd_to_read.json` 队列，JD 正文与读取时刻只按条目落 `current_jd_<N>.json`，两者之间不再有第三个「最近一条」的快照。整包升级、无老版本兼容包袱，所以直接删而不是加兼容分支：
+
+- `--step read` 只落本条 `current_jd_<N>.json`，不再写全局快照；读失败也不再拿上一条的正文兜底。
+- `_guard_decision` 删掉「per-index 快照缺失就回退全局 `read_ts`」的兜底，缺本条快照一律拒写并提示重新 `read` 本条；理由很直白——全局快照只剩最后一条，拿别条的读取时刻给本条放行，比缺基准更危险。
+- `--step init` 与 `--finalize-artifacts` 的收尾白名单不再涉及该文件，工作目录里不会再产生这个文件；旧目录里残留的同名文件不会被任何步骤读取。
+- `current_jd_序号.json` 与 `jd_to_read.json` 两个主结构未改动。
+
+**二、批量读 5 条硬上限。** `--indices` 超过 5 条直接拒绝执行（退出码非 0、一条都不读、不做静默截断），并打印建议批次；读法上强制「读完一批立刻逐条写判断，写完再读下一批」，写判断前记不清细节必须回读落盘的 `current_jd_<N>.json` 原文，禁止凭压缩后的会话记忆判断。原因见新增小节「批量读的硬规矩」。
+
+**验证**：`849 passed, 3 skipped`（干净解压的 tests 物料包内单进程串行复跑，0 failed / 0 errors），新增 15 条用例（`tests/test_261221d_global_jd_removed_batch_cap.py`）。
+
+### 岗位身份单一事实来源重构（26.12.21-b）
+
+缘由：26.12.20-a 让缺 jobId 时在 `current_jd_<N>.json`、队列、`current_jd.json` 三处之间依次回退，事后再补一层「错配就拒写」的校验。同一件事有两个以上权威来源，判定就会退化成「哪个来源更可信」——缓存残留、缓存被改写、队列与缓存不同步，任一情况都得再加一道门禁，等于在错的地基上继续叠补丁。本版把来源收敛成一个：**岗位身份只认本轮待投队列**。
+
+| 项 | 26.12.20-a | 26.12.21-b |
+|---|---|---|
+| 身份来源 | `current_jd_<N>.json` → 队列第 N 条 → `current_jd.json`（依次回退） | 仅队列第 N 条；取不到返回空串，直接拒写 |
+| `current_jd_<N>.json` 的角色 | 身份凭证（首选来源） | 纯阅读缓存：只承载本条 JD 正文与本条读取时刻，不参与身份判定 |
+| 落盘前校验 | 与序号缓存、队列双向比对，列出全部错配来源 | 只做「决策 jobId 等于队列第 N 条」单一比对，不一致或队列缺失即拒写 |
+| APPROVE 的读取时刻基准 | 全局 `current_jd.json`（批量读后可能已不是本条） | 本条 `current_jd_<N>.json`；缺失即拒写（26.12.21-d 起不再回退全局） |
+| 熔断事件里的 index / jobId | 取自 JD 文件里的字段 | 同样只取队列身份 |
+
+改动的函数（`scripts/serial_loop.py`）：
+
+- `_resolve_job_id_by_index`：删掉从序号缓存与 `current_jd.json` 回填身份的全部分支，只读队列；取不到返回空串，交落盘前校验拒写（26.12.21-d 起该全局文件本身也不再产生）。
+- `_check_decision_job_binding`：删掉与序号缓存的双向比对及相应告警文案，只比对队列。
+- `_guard_decision`：新增 `index` 入参；读取时刻只取本条阅读缓存 `current_jd_<N>.json`，缺失即拒写（26.12.21-d 起删除回退全局 `current_jd.json` 的兜底）。「必须 read 后才能 APPROVE」与「读后 15 分钟过期」两道语义一条都没放宽：本条缓存过期、读后间隔不足、本条缓存不在，照旧拒写。
+- `step_write_decision`：index 在进门禁之前先定好（读取时刻要按本条取），拒写提示里的补救动作改为核对队列第 N 条。
+
+行为变化只有一处：以前靠序号缓存「救回来」的写入，现在若队列取不到第 N 条，会明确拒写而不是拿缓存里的 id 落盘。队列由 `build-queue` 落盘、`read` 时校验，正常流程下不会取不到；一旦取不到就说明本轮队列已失真，此时拒写比写一份绑错岗位的决策安全。
+
+用例改写（`tests/test_261220a_write_decision_jobid_binding.py`，文件名沿用该批次，便于与同批约束一起复核）：删掉依赖缓存回填身份的用例组，改为四组新断言——队列缺失即拒写（队列文件缺失、条数不足，缓存与全局文件都在也不放行）；队列第 N 条与决策 jobId 不一致即拒写（缓存里写着一模一样的 id 也不能洗白）；序号缓存被篡改（jobId 与 index 字段同时改写）或整体缺失，落盘身份仍取队列；批量读多条后读取时刻取本条（本条刚读过而全局已是很久以前，写入不受影响；本条已过期时即便全局很新也拒写）。
+
+验证：源码树单进程串行全量 `808 passed, 3 skipped in 125.36s`（collected 811，0 失败 / 0 错误；3 条按 WebBridge 在线与否跳过的用例与 20-a、21-a 为同一批）。该测试文件内 20 条用例全部通过；`tests/test_audit_traceability.py` 里两条依赖旧回填口径的用例已按队列单源改写。除 `scripts/serial_loop.py`、上述测试文件与文档外无其他改动；不触碰投递台账与运行时画像。
+
+
 ### 标题硬排除词表精简（26.12.11-e）
 
 `HARD_EXCLUDE_TITLE` 里「麻将」删除（现在 23 条 → 删后 22 条），与之前删「棋牌」同一口径：通用硬排除不拦买家可能要投的岗，该类行业偏好改用画像 `off_direction_words` 配置。只删「麻将」这一个词，不顺带改其他默认行为。
@@ -282,6 +358,11 @@ python scripts/serial_loop.py --step reset-failed --include-skipped
 | 26.12.15-d | 767 | 764 | 0 / 3 | +0：仅文档与编码，无代码变更。`references/execution-manual.md` 命令表 `--extra` 后的写死数字 → `X` 占位并补「不是上限」注；`SKILL.md` 去 BOM（首字节恢复 `---`）。用例总数与 26.12.15-c 持平 |
 | 26.12.19-a | 779 | 776 | 0 / 3 | +12：空占位回退 3 条（`null` 占位回退主文件 / `{}` 同 / 槽位缺 `jobId` 不信任）+ 旧 `jobId` 硬拦截 2 条（槽位命中 / 回退主文件后命中）+ 无决策非 0 退出 3 条（`FAILED(no_decision)` 标记 / CLI 退出码映射源码锁 / 失败标记按次重置）+ 清槽不留占位 1 条 + init 代次隔离 3 条（归档 decisions 与序号快照 / 永久数据保留 / 连跑两次无残留）；另调整 2 处旧断言 |
 | 26.12.19-b | 780 | 777 | 0 / 3 | +1：槽位与主文件全不存在时也必须 `FAILED(no_decision)` + 退出码 3（`step_decide` 前置分支补齐，原实现静默 0 退出）。除该前置分支与文档外无逻辑变更 |
+| 26.12.20-a | 794 | 794 | 0 / 0 | +14：决策写入 jobId 绑定（批量读后按序号回填、逐条写入不串味、快照缺失回落队列、全局快照仅序号一致才采用、显式冲突拒写、显式匹配落盘、兼容镜像、辅助函数边界）。collected 780 → 794；26.12.19-b 有 3 条按 WebBridge 在线与否跳过的用例，本轮本机 daemon 在线实跑通过，故 passed 由 777 升到 794（离线复跑为 `791 passed, 3 skipped`） |
+| 26.12.21-a | 805 | 802 | 0 / 3 | +11：用户反馈三问题修复（`tests/test_261221a_orphan_guard_budget.py`）：同一份 JD 反复批熔断 / 不同 JD 连续批不熔断 / 熔断窗口到期自动解除 / 旧版 guard 无时间戳兼容 / 滚动预算续期与封顶 / 孤儿分类 4 种状态 / rebind 命中与未命中 / 缺参报错。collected 794 → 805；3 条 skipped 与 20-a 为同一批按 WebBridge 在线与否跳过的用例（离线口径 `802 passed, 3 skipped`，daemon 在线时为 `805 passed`）。同版另将 `SKILL.md` 去 BOM、换行统一回 LF，与 26.12.20-a 一致 |
+| 26.12.21-b | 811 | 808 | 0 / 3 | +6：岗位身份单一事实来源重构（`tests/test_261220a_write_decision_jobid_binding.py` 由 14 条改写为 20 条）：队列缺失拒写 2 条 / 队列第 N 条与决策不一致拒写 2 条 / 缓存被篡改或缺失不影响身份 3 条 / 批量读后读取时刻取本条 3 条 / 解析函数只认队列与纯函数边界 10 条。另 `tests/test_audit_traceability.py` 2 条改成显式 `--index` 按队列取身份。collected 805 → 811；3 条 skipped 同前（离线口径 `808 passed, 3 skipped`，daemon 在线时同值） |
+| 26.12.21-c | 836 | 833 | 0 / 3 | +25：用户反馈核查报告确认的四项真实问题修复（`tests/test_261221c_fatal_dialog_budget_doc.py`）。**Bug4 每日 150 上限弹窗漏检**（原判 unknown、本该停机却继续跑）：探针由「正文与弹窗混排后整体截断 3000 字」改为返回 `{dialogs, body}`、由 Python 侧「弹窗优先占 1500 字、正文只吃剩余预算」拼装，选择器补入 `.zp-start-chat-block-dialog` 与 `[class*="chat-block-dialog"]`，探针命中的若是上限文案则不再被画像不适配分支吞成 skip —— 覆盖 17 条（探针结构 2 / 文本拼装 7 / 判定分流 8）；**死常量** `APPROVE_BURST_LIMIT = 6` 删除（全仓无引用，仅留说明注释）2 条；**`next-batch` 续期提示**补「预算自动 +50 续期、封顶 600、`pool_incomplete` 与 `scroll_budget_exhausted` 分流」，上限由常量算出 3 条；**`SKILL.md` 预算口径**统一为 450 并写明 +50 续期/封顶 600，与代码一致性守卫 3 条。collected 811 → 836；3 条 skipped 同前。**审包整改（同日回改，版本号仍为 26.12.21-c）**：①死常量的删除说明注释原被出包脚本的注释剥离流程整段剥掉（`tools/comment_stripper.py` 未设白名单），已加 `# @keep` 保留机制并在残留自检中放行，重打后包内仍带这四行注释；②`references/execution-manual.md` 头部生成式内容标注块，以及 `SKILL.md`、该手册尾部的 AI 生成字样已清除；③`scripts/serial_loop.py` 换行由 CRLF 统一回 LF（仅换行，代码未改）。整改后在干净解压的 tests 物料包内原样复跑单进程串行全量：`833 passed, 3 skipped`，0 failed / 0 errors（单次约 2 分钟） |
+| 26.12.21-d | 852 | 849 | 0 / 3 | +15：全局快照退场与批量读上限（`tests/test_261221d_global_jd_removed_batch_cap.py`）：源码中全局快照引用只剩变更说明、模块无 `CURRENT_JD` 符号 3 条 / 只留旧全局快照时 APPROVE 拒写 2 条 / 读取时刻只取本条 `current_jd_<N>.json` 1 条 / 超过 5 条拒绝执行且一条不读 2 条 / 刚好 5 条照常执行且不落全局快照、缺快照中止后续读取、队列身份不符中止、上限文案取常量 4 条 / 文档硬规矩与旧口径清理 3 条 |
 
 26.12.15-a/b 的数字均为**单个 pytest 进程串行跑完**的结果（`python -m pytest tests -q`，约 4.5 分钟）。跑之前请注意三件事，否则结论不可信：
 
@@ -660,7 +741,7 @@ BOSS 搜索结果页实测为**单页固定 15 条、无分页器、滚动到底
 - **未达 450 一律不判穷尽、不许 `--step evolve`**：连续无新增只是"可能卡住"的信号，不是穷尽依据。`scroll_next_batch` 会在连续 `STABLE_THRESHOLD`(4) 次无新增且不足 450 时执行**强化加载**（抖动回滚 + 长等待，最多 8 轮）；仍不增长则返回 `error=pool_incomplete: X/450`，此时禁止换词，需人工确认登录态/风控/页面是否卡住；
 - `--step evolve` 门禁双重校验：`is_exhausted()` **且** `total_cards ≥ pool_target` 才放行；`no_new_streak` 连续 2 批无新增也不再能单独放行；
 - 旧状态兼容：若历史 `batch_state.json` 里 `exhausted=true` 但 `total_cards < 450`，加载时自动撤销穷尽标记并继续加载；
-- 滚动预算 `MAX_TOTAL_SCROLLS` 由 80 提到 200（450 张约需 30 次有效滚动，留足强化加载余量）；预算用尽但池未满时返回 `error=scroll_budget_exhausted`，同样不判穷尽；
+- 滚动预算 `MAX_TOTAL_SCROLLS` = **450 次**（与 450 池目标持平；450 张约需 30 次有效滚动，留足强化加载余量）。**预算用尽不是死锁**：池未满时按 `SCROLL_BUDGET_STEP` **自动 +50 续期**，累计额外额度上限 `SCROLL_BUDGET_MAX_EXTRA` = 150（即封顶 600 次）；续期到顶仍不满池，才返回 `error=scroll_budget_exhausted`，同样不判穷尽；
 - 每次 `next-batch` 打印「池容量 X/450」与滚动进度；确实需要强行跳词（调试用）才加 `--force`。
 
 **门禁适用范围（口径必须记准，26.12.08-d 修订）**：
@@ -791,6 +872,15 @@ python scripts/serial_loop.py --step init --ack-risk
   崩溃/强杀留下的残留锁不必手工清，下次动作类步骤会自动接管（持锁进程已退出、或 pid 已被系统复用给别的进程，都视为残留）；
 - 页面对齐以当前 DOM 实卡数为唯一真源（`--step next-batch` 重建窗口），队列与页面等长同序，`read/decide` 的 `--index` 即页面卡片位；
 - 跑长任务禁止用管道截断输出（`| Select-Object -First N`、`| head -n N`），管道提前关闭会终止 python 进程；
+- **决策熔断按「同一份 JD 反复批」判定（26.12.21-a）**：只统计同一份 JD（`read_ts` 相同）在 120s 内被 APPROVE 的次数，前 3 次照常放行，第 4 次再批才熔断（触发条件是窗口内同一份 JD 已批满 3 次）；
+  逐条读不同岗位再逐条 APPROVE 不会触发（旧版按窗口内总次数 6 次就熔断，不同岗位连读连批会被误杀）。窗口内绝对次数 60 次仅作兜底。
+  熔断窗口到期会**自动解除**，不需要再手工删 `decision_guard.json` 的 `circuit_open`；`--step init` 也不会清熔断状态，重跑前先看窗口是否已过。
+- **滚动预算不再死锁（26.12.21-a）**：`next-batch` 的单轮预算 450 次，与 450 池目标持平；预算用尽而池未满时按 +50 自动续期，
+  累计额外上限 150（封顶 600 次）。续期到顶仍不满池时，输出会给出可执行恢复路径（确认登录与渲染 → 人工滚回顶部 → 重跑 `next-batch`，
+  或直接 `--step build-queue` 用现有卡数建队继续投），不再只报 `scroll_budget_exhausted` 让人无路可走。
+- **已批未投不再变孤儿（26.12.21-a）**：投递结果 `unknown` / `failed` 或页面重置导致队列作废时，该岗位不会被丢弃：
+  `--step orphan-scan` 只读盘点「已决策 APPROVE 但未投成功」的岗位，`--step rebind --job-id <jobId>` 按 jobId 在当前队列重新定位并输出补投命令。
+  页面重置后旧索引必然错位，**不要按原 `--index` 硬投**；岗位已不在页面任何位置时不要硬投，先记录再继续投其他岗位。
 
 ## 免费体验与激活
 

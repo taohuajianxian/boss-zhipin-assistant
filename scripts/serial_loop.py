@@ -74,7 +74,9 @@ from scripts import decision_schema
 
 
 JD_TO_READ = os.path.join(WORK_DIR, "jd_to_read.json")
-CURRENT_JD = os.path.join(WORK_DIR, "current_jd.json")
+
+
+MAX_READ_BATCH = 5
 DECISION_FILE = os.path.join(WORK_DIR, "decision.json")
 
 DECISION_DIR = os.path.join(WORK_DIR, "decisions")
@@ -166,7 +168,7 @@ def _dump_decision_checked(index, data, context='决策落盘'):
         _DECISION_DUMP_ERRORS['count'] += 1
         _DECISION_DUMP_ERRORS['last'] = str(_e)
         print(f"[决策] ✗ {context}被拒: {_e}")
-        print("[决策] ★ 处置: 先运行 --step next-batch 加载岗位并 --step read 生成 current_jd.json，"
+        print("[决策] ★ 处置: 先运行 --step next-batch 加载岗位并 --step read 生成 current_jd_<N>.json，"
               "使该条决策能回指具体岗位后重新写入，切勿直接投递")
         return False
 
@@ -211,6 +213,7 @@ from scripts.deliver_engine import (deliver_inplace, check_delivery_target, DAIL
 from scripts.recommend_loader import (
     navigate_to_recommend, scroll_next_batch, is_exhausted, get_state, reset_state,
     MAX_TOTAL_SCROLLS, STABLE_THRESHOLD,
+    SCROLL_BUDGET_STEP, SCROLL_BUDGET_MAX_EXTRA,
 )
 from scripts.recommend_loader import clear_exhausted
 from scripts.recommend_loader import RECOMMEND_POOL_TARGET
@@ -799,7 +802,7 @@ def _runtime_artifact_groups():
     _ev = os.path.join(WORK_DIR, 'evidence')
     if os.path.isdir(_ev):
         groups['evidence'].append(_ev)
-    for _pat in ('current_jd.json', 'current_jd_*.json'):
+    for _pat in ('current_jd_*.json',):
         for _p in sorted(glob.glob(os.path.join(WORK_DIR, _pat))):
             if os.path.isfile(_p) and _p not in groups['jd_snapshots']:
                 groups['jd_snapshots'].append(_p)
@@ -850,7 +853,7 @@ def _finalize_run_artifacts(mode=None):
     _total = sum(len(_v) for _v in _groups.values())
 
     if _mode == 'keep':
-        print(f"[收尾] 运行中间产物: 保留现状（检出 {_total} 项：evidence/、current_jd*.json、"
+        print(f"[收尾] 运行中间产物: 保留现状（检出 {_total} 项：evidence/、current_jd_<N>.json、"
               f"decisions/、运行现场文件 jd_to_read/page_window/decision_last 等）；"
               f"如需归档或清理请加 --finalize-artifacts archive|clean")
         return {'mode': 'keep', 'total': _total, 'archived': 0, 'cleaned': 0, 'failed': 0, 'dest': ''}
@@ -1742,8 +1745,19 @@ def step_next_batch():
 
     if str(result.get("error") or "").startswith(("pool_incomplete", "scroll_budget_exhausted")):
         _need_err = int((get_state() or {}).get('pool_target', RECOMMEND_POOL_TARGET) or RECOMMEND_POOL_TARGET)
-        print(f"\n[分批] ⛔ 推荐池未加载满: {result.get('error')}")
+        _err_now = str(result.get("error") or "")
+        print(f"\n[分批] ⛔ 推荐池未加载满: {_err_now}")
         print(f"[分批]   穷尽指标 = 滚满 {_need_err} 个岗位；未达标不判穷尽、不允许 --step evolve")
+
+        _cap_max = MAX_TOTAL_SCROLLS + SCROLL_BUDGET_MAX_EXTRA
+        print(f"[分批]   ★ 预算说明（不是死锁）: 滚动预算基础 {MAX_TOTAL_SCROLLS} 次，"
+              f"用尽但池未满时自动 +{SCROLL_BUDGET_STEP} 续期（累计最多 +{SCROLL_BUDGET_MAX_EXTRA}，封顶 {_cap_max} 次）")
+        if _err_now.startswith("scroll_budget_exhausted"):
+            print(f"[分批]   本次是「续期已到顶({_cap_max} 次)仍不满池」，不是预算死锁；"
+                  f"按下面步骤处理后重跑会继续加载到 {_cap_max} 次")
+        else:
+            print(f"[分批]   本次是「强化加载 {STABLE_THRESHOLD} 轮无新增」导致池不增长，"
+                  f"与滚动预算无关（预算用尽会自动续期到 {_cap_max} 次）")
         print(f"[分批] ★ 先人工确认推荐页是否正常（登录态/风控/加载卡住），再重跑 --step next-batch")
         print(f"[分批] ★ 如确需强行换词（调试用）: --step evolve --force")
         return False
@@ -2425,6 +2439,169 @@ def _probe_gate(step_name, strict=False, quiet=False, persist=True):
     return True, p
 
 
+
+
+
+
+
+
+def _load_serial_results():
+
+    try:
+        _d = atomic_load_json(SERIAL_PROGRESS, default={}, label="serial_progress") or {}
+        _r = _d.get('results')
+        return _r if isinstance(_r, list) else []
+    except Exception:
+        return []
+
+
+def _result_status_map():
+
+    by_id, by_idx = {}, {}
+    for _r in _load_serial_results():
+        if not isinstance(_r, dict):
+            continue
+        _st = str(_r.get('deliver_status') or '')
+        _j = str(_r.get('jobId') or '').strip()
+        if _j:
+            by_id[_j] = _st
+        try:
+            by_idx[int(_r.get('index'))] = _st
+        except (TypeError, ValueError):
+            pass
+    return by_id, by_idx
+
+
+
+_ORPHAN_STATUSES = ('', 'unknown', 'failed', 'comm_limit', 'profile_mismatch', 'selector_broken')
+
+
+def collect_orphan_jobs():
+
+    by_id, by_idx = _result_status_map()
+    out = []
+    if not os.path.isdir(DECISION_DIR):
+        return out
+    for _fn in sorted(os.listdir(DECISION_DIR)):
+        if not (_fn.startswith('decision_') and _fn.endswith('.json')):
+            continue
+        try:
+            _idx = int(_fn[len('decision_'):-len('.json')])
+        except ValueError:
+            continue
+        try:
+            with open(os.path.join(DECISION_DIR, _fn), 'r', encoding='utf-8-sig') as _f:
+                _d = json.load(_f) or {}
+        except Exception:
+            continue
+        if not isinstance(_d, dict) or str(_d.get('decision') or '').upper() != 'APPROVE':
+            continue
+        _jid = str(_d.get('jobId') or '').strip()
+        _st = by_id.get(_jid, '') if _jid else by_idx.get(_idx, '')
+        if _st not in _ORPHAN_STATUSES:
+            continue
+        out.append({'index': _idx, 'jobId': _jid, 'status': _st or '(无投递记录)',
+                    'decided_at': str(_d.get('decided_at') or ''),
+                    'reason': str(_d.get('reason') or '')})
+    return out
+
+
+def _window_jobs():
+    try:
+        _win = atomic_load_json(PAGE_WINDOW, default={}, label='page_window') or {}
+    except Exception:
+        _win = {}
+    _jobs = _win.get('jobs') or []
+    return [j for j in _jobs if isinstance(j, dict)], _win
+
+
+def locate_job_in_queue(job_id):
+
+
+
+
+    _jid = str(job_id or '').strip()
+    if not _jid:
+        return 0, {}
+    try:
+        _q = load_jobs() or []
+    except Exception:
+        _q = []
+    for _i, _j in enumerate(_q, 1):
+        if isinstance(_j, dict) and str(_j.get('jobId') or '').strip() == _jid:
+            return _i, _j
+    _wj, _ = _window_jobs()
+    for _i, _j in enumerate(_wj, 1):
+        if str(_j.get('jobId') or '').strip() == _jid:
+            return _i, _j
+    return 0, {}
+
+
+def step_orphan_scan():
+
+    print("[孤儿] 扫描 decisions/ 与 serial_progress.results ...")
+    _orphans = collect_orphan_jobs()
+    _wj, _win = _window_jobs()
+    if not _orphans:
+        print("[孤儿] ✓ 未发现孤儿岗位（APPROVE 均已投递成功或已跳过）")
+        return True
+    print(f"[孤儿] 共 {len(_orphans)} 条已批未投成功：")
+    _hittable = 0
+    for _o in _orphans:
+        _i2, _j2 = locate_job_in_queue(_o['jobId'])
+        if _i2:
+            _hittable += 1
+            _pos = f"当前队列第 {_i2} 条({_j2.get('title') or ''})"
+        else:
+            _pos = "不在当前队列（页面已重置/换词）"
+        print(f"[孤儿]   原索引 {_o['index']} | {_o['jobId'] or '(无 jobId)'} | "
+              f"投递状态 {_o['status']} | 决策于 {_o['decided_at'] or '-'} | {_pos}")
+    print(f"[孤儿] 其中 {_hittable} 条可按 jobId 在当前队列重新定位")
+    print(f"[孤儿] 当前队列 {len(_wj)} 条（queue_epoch={_win.get('queue_epoch') or '-'}，"
+          f"作废={'是' if _win.get('queue_stale') else '否'}）")
+    print("[孤儿] ★ 补投流程（每步校验 jobId，不会错投）:")
+    print("[孤儿]   python serial_loop.py --step rebind --job-id <jobId>")
+    print("[孤儿]   python serial_loop.py --step read --index <新索引>")
+    print("[孤儿]   python serial_loop.py --step write-decision --index <新索引> "
+          "--decision APPROVE --reason \"...\" --job-id <jobId>")
+    print("[孤儿]   python serial_loop.py --step decide --index <新索引>")
+    print("[孤儿]   不在当前队列时: 先 --step next-batch 把池子滚回原位，再 rebind")
+    return True
+
+
+def step_rebind(job_id, index=0):
+
+    _jid = str(job_id or '').strip()
+    if not _jid and index > 0:
+        try:
+            _qj = load_jobs() or []
+        except Exception:
+            _qj = []
+        if 1 <= index <= len(_qj):
+            _jid = str((_qj[index - 1] or {}).get('jobId') or '').strip()
+    if not _jid:
+        print("ERROR: 需要 --job-id（或 --index 反查 jobId）")
+        return False
+    _i2, _j2 = locate_job_in_queue(_jid)
+    if not _i2:
+        _wj, _win = _window_jobs()
+        print(f"[补投] ✗ jobId {_jid} 不在当前队列（{len(_wj)} 条，"
+              f"queue_epoch={_win.get('queue_epoch') or '-'}，"
+              f"作废={'是' if _win.get('queue_stale') else '否'}）")
+        print("[补投]   页面重置后旧索引必然错位，不能按原索引重投")
+        print("[补投] ★ 处置: --step next-batch 把推荐池滚回原位 → --step build-queue → 再 rebind")
+        print("[补投] ★ 岗位已不在页面任何位置时: 不要硬投，--step orphan-scan 记录后继续投其他岗位")
+        return False
+    print(f"[补投] ✓ 当前队列定位: 第 {_i2} 条 | {_j2.get('title') or ''} | "
+          f"{_j2.get('company') or ''} | {_j2.get('salary') or ''} | jobId 校验一致")
+    print("[补投] ★ 下一步（顺序执行）:")
+    print(f"[补投]   python serial_loop.py --step read --index {_i2}")
+    print(f"[补投]   python serial_loop.py --step write-decision --index {_i2} "
+          f"--decision APPROVE --reason \"<JD 语义依据>\" --job-id {_jid}")
+    print(f"[补投]   python serial_loop.py --step decide --index {_i2}")
+    return True
+
+
 def step_probe():
 
     print("[探测] 断点续投现场探测（只读：不滚动、不刷新、不点击）")
@@ -3026,6 +3203,9 @@ def step_read(index):
         _pv = str((_probe or {}).get("verdict") or "")
         print(f"[串行] ★ 现场状态: {_pv}（{_VERDICT_LABEL.get(_pv, '未知')}）")
         print(f"[串行] ★ 处置: {_VERDICT_ADVICE.get(_pv, '先 --step probe 看现场，再按建议处理')}")
+
+        print("[串行] ★ 已批未投成功的岗位不会被丢弃, 处理完页面后运行: "
+              "python serial_loop.py --step orphan-scan 盘点 → --step rebind --job-id <jobId> 重定位")
         return False
 
     jobs = load_jobs()
@@ -3178,7 +3358,14 @@ def step_read(index):
         print(f"[串行]   说明: 技能自身会在每次投递前校验落点并清理多余的 BOSS 标签页，")
         print(f"[串行]   那是内部行为、不影响你在看的页面；AI 侧不用也不许额外动页。")
         print(f"[串行] ★ 若确需恢复，只能由用户确认后执行 --step init 重定位推荐页。")
-        atomic_dump_json(CURRENT_JD, { 'index': index, 'total': len(jobs), 'jobId': jid, 'title': title, 'company': company, 'salary': salary, 'page_order': page_order, 'jd_text': '', 'error': result.get('detail', ''), 'surface_info': job, }, indent=2)
+        try:
+            atomic_dump_json(os.path.join(WORK_DIR, "current_jd_{0}.json".format(index)),
+                             { 'index': index, 'total': len(jobs), 'jobId': jid, 'title': title,
+                               'company': company, 'salary': salary, 'page_order': page_order,
+                               'jd_text': '', 'error': result.get('detail', ''),
+                               'surface_info': job, 'read_ts': time.time(), }, indent=2)
+        except Exception as _e_fail:
+            print(f"[串行] ⚠ 失败占位快照落盘失败(current_jd_{0}.json): {_e_fail}".format(index))
         return False
 
     jd_data = result.get('jd', {})
@@ -3204,7 +3391,7 @@ def step_read(index):
             pass
 
     _jd_payload = { 'index': index, 'total': len(jobs), 'jobId': jid, 'title': title, 'company': company, 'salary': salary, 'page_order': page_order, 'jd_text': jd_text, 'jd_full': jd_data, 'surface_info': job, 'read_ts': time.time(), }
-    atomic_dump_json(CURRENT_JD, _jd_payload, indent=2)
+
     _log_read_index(index, _jd_payload.get("jobId"))
 
     try:
@@ -3223,8 +3410,8 @@ def step_read(index):
     except Exception:
         pass
 
-    print(f"[串行] JD已写入 current_jd.json (共{len(jd_text)}字)")
-    print(f"[串行] ★ 等待AI阅读 current_jd.json 并给出决策")
+    print(f"[串行] JD已写入 current_jd_{index}.json (共{len(jd_text)}字)")
+    print(f"[串行] ★ 等待AI阅读 current_jd_{index}.json 并给出决策")
     print(f"[串行] ★ 决策方式 (v5.7 推荐):")
     print(f"  python serial_loop.py --step write-decision --decision APPROVE --reason \"理由\"")
     print(f"  python serial_loop.py --step write-decision --decision REJECT --reason \"理由\"")
@@ -3275,6 +3462,18 @@ def step_read_many(indices):
         print("ERROR: --indices 需形如 1,3,5")
         return False
 
+
+    if len(idxs) > MAX_READ_BATCH:
+        _batches = [idxs[_i:_i + MAX_READ_BATCH] for _i in range(0, len(idxs), MAX_READ_BATCH)]
+        print("ERROR: --indices 一次最多 {0} 条（本次 {1} 条），已拒绝执行，未读取任何 JD"
+              .format(MAX_READ_BATCH, len(idxs)))
+        print("[批量读] · 原因: 一次读太多，写判断时只能凭压缩后的记忆，容易把决策批到别的岗位上")
+        print("[批量读] · 正确做法: 分批读，每读完一批立刻逐条 write-decision，写完再读下一批")
+        print("[批量读] · 建议批次: " + " / ".join(
+            ",".join(str(_i) for _i in _b) for _b in _batches[:3])
+            + (" / ..." if len(_batches) > 3 else ""))
+        return False
+
     got = []
     skipped = []
     for idx in idxs:
@@ -3283,35 +3482,28 @@ def step_read_many(indices):
         if not ok:
             print(f"[批量读] ✗ 第 {idx} 条读取失败，已中止后续读取（继续读会读错岗位）")
             break
+
         data = {}
+        _per_path = os.path.join(WORK_DIR, "current_jd_{0}.json".format(idx))
         try:
-            data = atomic_load_json(CURRENT_JD, default={}, label="current_jd") or {}
+            if os.path.exists(_per_path):
+                data = atomic_load_json(_per_path, default={}, label="current_jd_n") or {}
+            else:
+                print(f"[批量读] ⚠ 第 {idx} 条没有落盘快照 current_jd_{idx}.json")
         except Exception as e:
             print(f"[批量读] ⚠ 第 {idx} 条读取失败: {e}")
             break
+        if data.get("auto_skip"):
+            skipped.append((idx, data))
+            print(f"[批量读] · 第 {idx} 条由规则层直接排除，无需读 JD: "
+                  f"{(data.get('auto_skip') or {}).get('reason', '')[:60]}")
+            continue
 
         _exp_jid = ""
         try:
             _exp_jid = str((load_jobs()[idx - 1] or {}).get("jobId") or "")
         except Exception:
             _exp_jid = ""
-
-
-        _per_path = os.path.join(WORK_DIR, "current_jd_{0}.json".format(idx))
-        if os.path.exists(_per_path):
-            try:
-                _per = atomic_load_json(_per_path, default={}, label="current_jd_n") or {}
-                _per_jid = str(_per.get("jobId") or "")
-                if _per.get("auto_skip"):
-                    skipped.append((idx, _per))
-                    print(f"[批量读] · 第 {idx} 条由规则层直接排除，无需读 JD: "
-                          f"{(_per.get('auto_skip') or {}).get('reason', '')[:60]}")
-                    continue
-                if _per.get("jd_text") and (not _exp_jid or not _per_jid
-                                            or _per_jid == _exp_jid):
-                    data = _per
-            except Exception as _per_err:
-                print(f"[批量读] ⚠ 第 {idx} 条占位快照读取失败: {_per_err}")
 
         _got_jid = str(data.get("jobId") or "")
         if not _jd_matches_queue(data, _exp_jid):
@@ -3385,7 +3577,18 @@ def _print_evidence_breakdown(data, jd_txt):
 
 DECISION_GUARD = os.path.join(WORK_DIR, "decision_guard.json")
 APPROVE_BURST_WINDOW = 120
-APPROVE_BURST_LIMIT = 6
+
+
+
+
+
+# 26.12.21-c：删除死常量 APPROVE_BURST_LIMIT（原值 6）。
+#   旧口径「窗口内 6 次 APPROVE 即熔断」已在 26.12.21-a 废止，改由下面的
+#   SAME_READ_BURST_LIMIT（同一份 JD 反复批）与 HARD_APPROVE_LIMIT（绝对次数兜底）决定，
+#   该常量全仓无引用；继续留着只会让人误以为 6 次仍是生效熔断阈值。
+SAME_READ_BURST_LIMIT = 3
+HARD_APPROVE_LIMIT = 60
+CIRCUIT_AUTO_RELEASE = True
 MIN_READ_GAP = 2.0
 import re as _re_guard
 
@@ -3416,39 +3619,64 @@ def _guard_save(g):
         pass
 
 
-def _guard_decision(decision, reason):
+def _guard_decision(decision, reason, index=None):
+
+
+
+
+
+
 
     if str(decision).upper() != "APPROVE":
         return True, ""
     now = time.time()
     g = _guard_load()
     if g.get("circuit_open"):
-        return False, ("本轮已熔断：APPROVE 过于密集，疑似脚本批量投。"
-                       "请人工确认后删除 {0} 的 circuit_open 再继续".format(_guard_path()))
+        try:
+            _opened_at = float(g.get("circuit_open_at") or 0.0)
+        except (TypeError, ValueError):
+            _opened_at = 0.0
+        _left = (APPROVE_BURST_WINDOW - (now - _opened_at)) if _opened_at > 0 else 0.0
+
+        if CIRCUIT_AUTO_RELEASE and (_opened_at <= 0 or _left <= 0):
+            print("[决策] ✓ 熔断窗口已到期，自动解除熔断（无需人工删字段）")
+            g["circuit_open"] = False
+            g.pop("circuit_open_at", None)
+            g["approve_ts"] = []
+            g["approve_events"] = []
+            _guard_save(g)
+        else:
+            _tip = ("窗口还有 {0}s 后自动解除".format(int(_left)) if _left > 0
+                    else "可人工删除 {0} 的 circuit_open 立即解除".format(_guard_path()))
+            return False, ("本轮已熔断：同一份 JD 被反复 APPROVE / APPROVE 异常密集，"
+                           "疑似脚本批量投。{0}".format(_tip))
 
 
-    if not os.path.exists(CURRENT_JD):
-        return False, "没有 current_jd.json：APPROVE 必须来自 read 之后的语义判断"
-    _mtime = os.path.getmtime(CURRENT_JD)
+    if not (isinstance(index, int) and index > 0):
+        return False, "APPROVE 必须带 --index：read_ts 只认本条 current_jd_<N>.json"
+    _per_path = _jd_index_snapshot_path(index)
+    _per_meta = _load_json_dict(_per_path, 'current_jd_{0}.json'.format(index))
+    if not _per_meta:
 
-
-
+        return False, ("没有 current_jd_{0}.json：APPROVE 必须来自 read 之后的语义判断"
+                       .format(index))
+    _jd_meta = _per_meta
+    _ts_label = 'current_jd_{0}.json'.format(index)
 
     _read_ts = 0.0
     try:
-        _jd_meta = atomic_load_json(CURRENT_JD, default={}, label="current_jd") or {}
         _read_ts = float(_jd_meta.get("read_ts") or 0.0)
     except Exception:
         _read_ts = 0.0
     _gap = (now - _read_ts) if _read_ts > 0 else None
     if _gap is None:
-        print("[决策] ⚠ current_jd.json 缺 read_ts（非 read 步骤写入或旧版文件），"
-              "本次跳过「读后思考间隔」门禁")
+        print("[决策] ⚠ {0} 缺 read_ts（非 read 步骤写入或旧版文件），"
+              "本次跳过「读后思考间隔」门禁".format(_ts_label))
     if _gap is not None and MIN_READ_GAP and _gap < MIN_READ_GAP:
         return False, (f"read 到写决策仅 {_gap:.1f}s（<{MIN_READ_GAP:g}s），"
                        "视为未真正阅读 JD，请重读后再判")
     if _gap is not None and _gap > 900:
-        return False, f"current_jd.json 已过期 {int(_gap)}s（>15min），请重新 read"
+        return False, f"{_ts_label} 已过期 {int(_gap)}s（>15min），请重新 read"
 
 
     _rs = str(reason or "").strip()
@@ -3459,23 +3687,126 @@ def _guard_decision(decision, reason):
 
     ts = [t for t in (g.get("approve_ts") or []) if isinstance(t, (int, float))
           and now - t <= APPROVE_BURST_WINDOW]
-    if len(ts) >= APPROVE_BURST_LIMIT:
+
+
+    evs = [e for e in (g.get("approve_events") or []) if isinstance(e, dict)
+           and isinstance(e.get("ts"), (int, float))
+           and now - e["ts"] <= APPROVE_BURST_WINDOW]
+    if not evs and ts:
+
+        evs = [{"ts": t, "read_ts": 0.0} for t in ts]
+    _same = {}
+    for _e in evs:
+        try:
+            _rk = round(float(_e.get("read_ts") or 0.0), 3)
+        except (TypeError, ValueError):
+            _rk = 0.0
+        if _rk > 0:
+            _same[_rk] = _same.get(_rk, 0) + 1
+    _dup_key = next((k for k, v in _same.items() if v >= SAME_READ_BURST_LIMIT), None)
+    _burst_trip = ''
+    if _dup_key is not None:
+        _burst_trip = ("同一份 JD（read_ts={0}）在 {1}s 内被 APPROVE {2} 次 ≥ {3}".format(
+            _dup_key, APPROVE_BURST_WINDOW, _same[_dup_key], SAME_READ_BURST_LIMIT))
+    elif len(evs) >= HARD_APPROVE_LIMIT:
+        _burst_trip = ("{0}s 内 APPROVE {1} 次 ≥ 兜底上限 {2}".format(
+            APPROVE_BURST_WINDOW, len(evs), HARD_APPROVE_LIMIT))
+    if _burst_trip:
         g["circuit_open"] = True
+        g["circuit_open_at"] = now
         g["approve_ts"] = ts
+        g["approve_events"] = evs
         _guard_save(g)
-        print(f"[决策] ⛔ 熔断：{APPROVE_BURST_WINDOW}s 内已 APPROVE {len(ts)} 次，"
-              "判定为脚本批量批，停本轮")
-        return False, ("APPROVE 频次熔断（{0}s 内 {1} 次 ≥ {2}）："
-                       "批量自动批已禁用，请逐条 read 后人工判".format(
-                           APPROVE_BURST_WINDOW, len(ts), APPROVE_BURST_LIMIT))
+        print(f"[决策] ⛔ 熔断：{_burst_trip}，判定为脚本批量批，停本轮")
+        print(f"[决策]   处置：{APPROVE_BURST_WINDOW}s 后自动解除，或删 {_guard_path()} 的 circuit_open")
+        return False, f"APPROVE 熔断（{_burst_trip}）：批量自动批已禁用，请逐条 read 后人工判"
 
     ts.append(now)
     g["approve_ts"] = ts
+
+    _idx_snap = index if (isinstance(index, int) and index > 0) else None
+    _jid_snap = _queue_job_id(_idx_snap) if _idx_snap else ""
+    evs.append({"ts": now, "read_ts": round(_read_ts, 3),
+                "index": _idx_snap, "jobId": _jid_snap})
+    g["approve_events"] = evs
     _guard_save(g)
     return True, ""
 
 
-def step_write_decision(decision, reason='', sub_json='', evidence_json='', sub_file='', evidence_file='', allow_incomplete=False, index=None):
+def _jd_index_snapshot_path(index):
+
+    return os.path.join(WORK_DIR, "current_jd_{0}.json".format(index))
+
+
+def _load_json_dict(path, label=''):
+
+    if not path or not os.path.exists(path):
+        return {}
+    try:
+        with open(path, 'r', encoding='utf-8-sig') as _f:
+            _data = json.load(_f)
+        return _data if isinstance(_data, dict) else {}
+    except Exception as _e:
+        print(f"[决策] WARN 读取 {label or os.path.basename(path)} 失败: {_e}")
+        return {}
+
+
+def _queue_job_id(index):
+
+    if not isinstance(index, int) or index <= 0:
+        return ''
+    try:
+        _jobs = load_jobs() or []
+        if 1 <= index <= len(_jobs):
+            return str((_jobs[index - 1] or {}).get('jobId', '') or '').strip()
+        print(f"[决策] WARN 队列只有 {len(_jobs)} 条，取不到第 {index} 条")
+    except Exception as _e:
+        print(f"[决策] WARN 队列读取失败: {_e}")
+    return ''
+
+
+def _resolve_job_id_by_index(index):
+
+
+
+
+
+
+
+
+    if not isinstance(index, int) or index <= 0:
+        return '', ''
+    _qj = _queue_job_id(index)
+    if _qj:
+        return _qj, '队列第 {0} 条'.format(index)
+    return '', ''
+
+
+def _check_decision_job_binding(index, job_id):
+
+
+
+
+
+
+
+    _jid = str(job_id or '').strip()
+    if not isinstance(index, int) or index <= 0:
+        return True, ''
+    _qj = _queue_job_id(index)
+    if not _qj:
+        return False, ("队列里取不到第 {0} 条（队列缺失或条数不足），"
+                       "岗位身份无从确认，拒绝写入").format(index)
+    if not _jid:
+        return False, ("第 {0} 条决策缺少 jobId（队列第 {0} 条为 {1}），"
+                       "写入后 decide 无法回指岗位").format(index, _qj)
+    if _qj != _jid:
+        return False, '决策 jobId={0} 与队列第 {1} 条({2}) 不一致'.format(_jid, index, _qj)
+    return True, ''
+
+
+
+def step_write_decision(decision, reason='', sub_json='', evidence_json='', sub_file='', evidence_file='', allow_incomplete=False, index=None, job_id=''):
 
 
 
@@ -3488,7 +3819,13 @@ def step_write_decision(decision, reason='', sub_json='', evidence_json='', sub_
         return False
 
 
-    _g_ok, _g_msg = _guard_decision(decision, reason)
+    if index is None:
+        try:
+            index = int(load_serial_progress().get("current_index") or 0)
+        except Exception:
+            index = 0
+
+    _g_ok, _g_msg = _guard_decision(decision, reason, index)
     if not _g_ok:
         print(f"[决策] ⛔ 拒绝写入: {_g_msg}")
         return False
@@ -3521,15 +3858,25 @@ def step_write_decision(decision, reason='', sub_json='', evidence_json='', sub_
 
 
 
-    if not str(data.get('jobId', '') or '').strip():
-        try:
-            if os.path.exists(CURRENT_JD):
-                with open(CURRENT_JD, 'r', encoding='utf-8-sig') as _jf:
-                    _cur_jid = str((json.load(_jf) or {}).get('jobId', '') or '')
-                if _cur_jid:
-                    data['jobId'] = _cur_jid
-        except Exception as _e:
-            print(f"[决策] WARN jobId 回填失败(不影响写入): {_e}")
+
+    _explicit_jid = str(job_id or data.get('jobId') or data.get('job_id') or '').strip()
+    if _explicit_jid:
+        data['jobId'] = _explicit_jid
+        _bind_ok, _bind_msg = _check_decision_job_binding(index, _explicit_jid)
+        if not _bind_ok:
+            print(f"[决策] ✗ 拒绝写入: {_bind_msg}")
+            print("[决策] · 后果: decisions/decision_<N>.json 会带着别的岗位 id 被 decide 消费，直接投错岗位")
+            print("[决策] · 补救: 核对 --job-id 是否等于队列第 N 条，或用 --step read --index N 核对本条岗位")
+            return False
+        print(f"[决策] · 已采用显式指定的 jobId: {_explicit_jid}")
+    else:
+        _resolved_jid, _resolved_src = _resolve_job_id_by_index(index)
+        if _resolved_jid:
+            data['jobId'] = _resolved_jid
+            print(f"[决策] · 已回填 jobId（来源 {_resolved_src}）: {_resolved_jid}")
+        elif isinstance(index, int) and index > 0:
+            print(f"[决策] WARN 第 {index} 条暂无可回填的 jobId，落盘前会再校验一次")
+
     if _sub:
         data['sub'] = _sub
     if _ev:
@@ -3579,13 +3926,14 @@ def step_write_decision(decision, reason='', sub_json='', evidence_json='', sub_
 
     try:
         _jd_txt = ''
-        if os.path.exists(CURRENT_JD):
-            with open(CURRENT_JD, 'r', encoding='utf-8-sig') as _jf:
-                _cur_for_ev = json.load(_jf) or {}
 
-
-                _jd_txt = (decision_schema.build_evidence_corpus(_cur_for_ev)
-                           or _cur_for_ev.get('jd_text', '') or '')
+        _cur_for_ev = {}
+        if isinstance(index, int) and index > 0:
+            _cur_for_ev = _load_json_dict(_jd_index_snapshot_path(index),
+                                          'current_jd_{0}.json'.format(index))
+        if _cur_for_ev:
+            _jd_txt = (decision_schema.build_evidence_corpus(_cur_for_ev)
+                       or _cur_for_ev.get('jd_text', '') or '')
         if _jd_txt and data.get('sub'):
             _pre = decision_schema.validate(data, _jd_txt, mode=decision_schema.gate_mode())
             if not _pre.get('ok', True) or not _pre.get('evidence_ok', True):
@@ -3606,23 +3954,16 @@ def step_write_decision(decision, reason='', sub_json='', evidence_json='', sub_
         print(f"[决策] WARN 证据预检异常(不影响写入判定): {_e}")
 
 
-    if index is None:
-        try:
-            index = int(load_serial_progress().get("current_index") or 0)
-        except Exception:
-            index = 0
 
-    if isinstance(index, int) and index > 0 \
-            and not str(data.get('jobId') or data.get('job_id') or '').strip():
-        try:
-            _qjobs = load_jobs()
-            if 1 <= index <= len(_qjobs):
-                _qj = str((_qjobs[index - 1] or {}).get('jobId', '') or '').strip()
-                if _qj:
-                    data['jobId'] = _qj
-                    print(f"[决策] · 已按队列第 {index} 条补齐 jobId: {_qj}")
-        except Exception as _e:
-            print(f"[决策] WARN 按队列补齐 jobId 失败: {_e}")
+    _bind_ok, _bind_msg = _check_decision_job_binding(
+        index, data.get('jobId') or data.get('job_id'))
+    if not _bind_ok:
+        print(f"[决策] ✗ 拒绝写入: {_bind_msg}")
+        print("[决策] · 后果: 决策会绑到别的岗位上，decide 会按错误 jobId 投递")
+        print("[决策] · 补救: 先用 python serial_loop.py --step read --index {0} 核对队列第 {0} 条".format(index))
+        print("        或用 --job-id 显式指定队列第 {0} 条岗位 id 后重试".format(index))
+        return False
+
     if not _dump_decision_checked(index, data, '决策写入'):
         return False
     if isinstance(index, int) and index > 0:
@@ -3661,29 +4002,24 @@ def _jd_evidence_block(index):
             _tgt_jid = str((_jobs[index - 1] or {}).get("jobId", "") or "")
 
 
-        _per_path = os.path.join(WORK_DIR, "current_jd_{0}.json".format(index))
-        if os.path.exists(_per_path):
-            _per = atomic_load_json(_per_path, default={}, label="current_jd_n") or {}
 
-            if _per.get("auto_skip"):
-                return ""
-            _per_jid = str(_per.get("jobId", "") or "")
-            if _per_jid:
-                if _tgt_jid and _per_jid != _tgt_jid:
-                    return ("current_jd_{0}.json 是 {1}，本条目标是第 {0} 条({2})"
-                            .format(index, _per_jid[:12], _tgt_jid[:12]))
-                return ""
-        _cur = atomic_load_json(CURRENT_JD, default={}, label="current_jd") or {}
-        _cur_jid = str(_cur.get("jobId", "") or "")
-        _jobs = load_jobs() or []
-        _tgt_jid = ""
-        if 0 <= index - 1 < len(_jobs):
-            _tgt_jid = str((_jobs[index - 1] or {}).get("jobId", "") or "")
-        if not _cur_jid:
-            return "current_jd.json 无 jobId，无法确认本条 JD 已读"
-        if _tgt_jid and _cur_jid != _tgt_jid:
-            return (f"current_jd 是第 {_cur.get('index')} 条({_cur_jid[:12]})，"
-                    f"本条目标是第 {index} 条({_tgt_jid[:12]})")
+        _per_path = os.path.join(WORK_DIR, "current_jd_{0}.json".format(index))
+        if not os.path.exists(_per_path):
+            return "没有 current_jd_{0}.json，本条 JD 未读，无法确认决策对位".format(index)
+        try:
+            _per = atomic_load_json(_per_path, default={}, label="current_jd_n") or {}
+        except Exception as _pe:
+
+            return "current_jd_{0}.json 读取失败({1})，无法确认本条 JD 已读".format(index, _pe)
+
+        if _per.get("auto_skip"):
+            return ""
+        _per_jid = str(_per.get("jobId", "") or "")
+        if not _per_jid:
+            return "current_jd_{0}.json 无 jobId，无法确认本条 JD 已读".format(index)
+        if _tgt_jid and _per_jid != _tgt_jid:
+            return ("current_jd_{0}.json 是 {1}，本条目标是第 {0} 条({2})"
+                    .format(index, _per_jid[:12], _tgt_jid[:12]))
         return ""
     except Exception as _e:
         print(f"[串行] WARN JD 错位校验异常(不拦截): {_e}")
@@ -3726,8 +4062,9 @@ def step_decide(index):
 
 
     try:
-        _cur_jd_check = atomic_load_json(CURRENT_JD, default={}, label="current_jd") or {}
-        _cur_jd_index = _cur_jd_check.get("index")
+
+        _cur_jd_check = {}
+        _cur_jd_index = None
         _cur_jd_jid = str(_cur_jd_check.get("jobId", "") or "")
         _tgt_jid = ""
         try:
@@ -3736,7 +4073,6 @@ def step_decide(index):
                 _tgt_jid = str((_tgt_jobs[index - 1] or {}).get("jobId", "") or "")
         except Exception:
             _tgt_jid = ""
-
 
         _per_snap = {}
         try:
@@ -3755,7 +4091,7 @@ def step_decide(index):
         elif _per_ok and _per_snap.get("auto_skip"):
             pass
         elif not _cur_jd_check:
-            print("[串行] ⚠ JD 读取核对: current_jd.json 不存在或为空，本条未读 JD")
+            print(f"[串行] ⚠ JD 读取核对: current_jd_{index}.json 不存在或为空，本条未读 JD")
             print(f"[串行] · 若本条需语义判定，请先 read --index {index}，否则规则层结论可能不准")
         elif _tgt_jid and _cur_jd_jid and _cur_jd_jid != _tgt_jid:
             print(f"[串行] ⚠ JD 读取核对: 当前 JD 是第 {_cur_jd_index} 条({_cur_jd_jid[:12]}), "
@@ -3843,13 +4179,14 @@ def step_decide(index):
 
     try:
         _jd_text = ''
-        _cur_jd = {}
-        if os.path.exists(CURRENT_JD):
-            with open(CURRENT_JD, 'r', encoding='utf-8-sig') as _jf:
-                _cur_jd = json.load(_jf) or {}
 
-                _jd_text = (decision_schema.build_evidence_corpus(_cur_jd)
-                            or _cur_jd.get('jd_text', '') or '')
+        _cur_jd = {}
+        if isinstance(index, int) and index > 0:
+            _cur_jd = _load_json_dict(_jd_index_snapshot_path(index),
+                                      'current_jd_{0}.json'.format(index))
+        if _cur_jd:
+            _jd_text = (decision_schema.build_evidence_corpus(_cur_jd)
+                        or _cur_jd.get('jd_text', '') or '')
 
 
 
@@ -3888,7 +4225,8 @@ def step_decide(index):
 
 
         if not _audit_jid and _gate.get('mode') != 'off':
-            print("[串行] ⚠ 审计缺岗位标识: decision.json 与 current_jd.json 均无 jobId，本条审计无法回指岗位")
+            print("[串行] ⚠ 审计缺岗位标识: decision.json 与 current_jd_%s.json 均无 jobId，"
+                  "本条审计无法回指岗位" % (index,))
         if not _gate['ok']:
             _errs = '; '.join(_gate['errors'])[:160]
             print(f"[串行] ⚠ 取证门未通过({_gate['mode']}): {_errs}")
@@ -4187,6 +4525,9 @@ def step_decide(index):
         if status == 'unknown':
             progress['consecutive_unknown_count'] = progress.get('consecutive_unknown_count', 0) + 1
             print(f"[串行] ★ 连续 unknown 计数: {progress['consecutive_unknown_count']}/{MAX_CONSECUTIVE_UNKNOWN}")
+
+            print(f"[串行] ★ 该岗位(jobId={jid})已批未确认成功，已登记; 页面恢复后可用 "
+                  f"--step rebind --job-id {jid} 重新定位补投")
             if progress['consecutive_unknown_count'] >= MAX_CONSECUTIVE_UNKNOWN:
                 print(f"[串行] ★★★ 连续 {MAX_CONSECUTIVE_UNKNOWN} 次投递结果 unknown，疑似每日上限或页面异常，熔断停止 ★★★")
                 progress['target_met'] = target_check['target_met']
@@ -5061,9 +5402,12 @@ def main():
                         choices=['init', 'next-batch', 'build-queue', 'read', 'write-decision',
                                  'decide', 'evolve', 'navigate-search', 'add-keyword',
                                  'finish', 'status', 'reset-failed', 'doctor', 'probe',
+                                 'orphan-scan', 'rebind',
                                  'finalize'],
                         help="执行步骤 (reset-failed: 归档并清除失败记录; "
                              "doctor [--tabs]: B方案诊断; probe: 只读探测断点现场状态; "
+                             "orphan-scan: 盘点已批未投成功的孤儿岗位; "
+                             "rebind --job-id X: 按 jobId 在当前队列重新定位以补投; "
                              "finalize: 单独收尾运行中间产物，配合 --finalize-artifacts)")
     parser.add_argument("--include-terminal", action="store_true",
                         help="reset-failed 时连终止态失败(重复投递/上限类)一起清除，慎用")
@@ -5073,7 +5417,11 @@ def main():
     parser.add_argument("--index", type=int, default=0,
                         help="处理第几条 (read/decide时需要)")
     parser.add_argument("--indices", default="",
-                        help="read：一次读多条，如 1,3,5；每条落盘 current_jd_<N>.json 并只打印摘要")
+                        help="read：一次读多条，如 1,3,5；每条落盘 current_jd_<N>.json 并只打印摘要。"
+                             "一次最多 5 条，超限直接拒绝并提示分批")
+    parser.add_argument("--job-id", default="", dest="job_id",
+                        help="write-decision：显式指定本条决策对应的岗位 id；不传则按 "
+                             "队列第 N 条回填（岗位身份只认 jd_to_read.json 队列）")
     parser.add_argument("--extra", type=int, default=None,
                         help="init：今天临时加减投递目标。加份传正数（X 表示份数，示例数字不代表上限）；"
                              "临时降额传负数（-X 表示减掉的份数）；传 0 表示清除临时额度。"
@@ -5082,7 +5430,7 @@ def main():
                         choices=list(ARTIFACT_FINALIZE_MODES),
                         help="运行中间产物收尾：keep=保留现状(默认，与旧行为一致)；"
                              "archive=归档到 _archive/run_<时间戳>/；"
-                             "clean=直接删除 evidence/、current_jd*.json、decisions/ 等"
+                             "clean=直接删除 evidence/、current_jd_<N>.json、decisions/ 等"
                              "（decision_audit.jsonl、serial_progress.json、投递汇总.html 等永久数据不受影响）")
     parser.add_argument("--decision", default="",
                         help="AI决策 APPROVE/REJECT (write-decision时需要)")
@@ -5207,7 +5555,8 @@ def main():
                                        getattr(args, 'sub_json', ''), getattr(args, 'evidence_json', ''),
                                        getattr(args, 'sub_file', ''), getattr(args, 'evidence_file', ''),
                                        getattr(args, 'allow_incomplete', False),
-                                       index=getattr(args, 'index', None)):
+                                       index=getattr(args, 'index', None),
+                                       job_id=getattr(args, 'job_id', '')):
 
 
                 sys.exit(1)
@@ -5252,6 +5601,14 @@ def main():
 
         elif args.step == 'finish':
             step_finish()
+
+        elif args.step == 'orphan-scan':
+            if not step_orphan_scan():
+                sys.exit(1)
+
+        elif args.step == 'rebind':
+            if not step_rebind(getattr(args, 'job_id', ''), index=getattr(args, 'index', 0) or 0):
+                sys.exit(1)
 
         elif args.step == 'probe':
             if not step_probe():

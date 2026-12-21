@@ -44,10 +44,10 @@ python <SKILL_DIR>/scripts/env_check.py
 | init --extra | `serial_loop.py --step init --extra X` | 只给今天临时加减投递目标（写 `daily_quota.json`，次日自动失效）。`X` 用正数表示追加份数，**用负数表示临时降额**（`-X`，从当日目标里扣掉 X 份），传 `0` 表示清除临时额度；**不改 `user_profile.json`**。`X` 换成你自己的数字，示例里的数字不是上限 |
 | next-batch | `serial_loop.py --step next-batch` | 滚动加载一批约 50 条岗位，追加到缓存 |
 | build-queue | `serial_loop.py --step build-queue` | 生成与当前页面等长同序的 `jd_to_read.json`（规则层自动初筛 + 索引对齐 + 关键词产出比体检） |
-| read | `serial_loop.py --step read --index N` | 读取第 N 条 JD 到 `current_jd.json` |
-| read 批量 | `serial_loop.py --step read --indices 1,3,5` | 一次读多条，逐条落盘 `current_jd_<N>.json`（投递前核对优先认该文件，避免被下一条覆盖） |
+| read | `serial_loop.py --step read --index N` | 读取第 N 条 JD 到本条 `current_jd_<N>.json`（26.12.21-d 起全局快照已移除） |
+| read 批量 | `serial_loop.py --step read --indices 1,3,5` | 一次读多条，逐条落盘 `current_jd_<N>.json`（投递前核对优先认该文件，避免被下一条覆盖）；**一次最多 5 条**，超限直接拒绝执行并提示分批 |
 | decide | `serial_loop.py --step decide --index N` | 执行上一步决策：投递并检查目标。无可校验决策（含槽位文件与主文件都不存在、或两者都为空）、或决策的 `jobId` 与本条目标岗位不一致时**以退出码 3 失败退出**、不投递，上层不得当作已完成 |
-| write-decision | `serial_loop.py --step write-decision --index N --decision APPROVE --reason "理由"` | 按索引落盘决策到 `decisions/decision_<N>.json`（`--index` 不传则回退进度文件当前索引；批量预写须显式 `--index N`） |
+| write-decision | `serial_loop.py --step write-decision --index N --decision APPROVE --reason "理由" [--job-id jid_xxx]` | 按索引落盘决策到 `decisions/decision_<N>.json`（`--index` 不传则回退进度文件当前索引；批量预写须显式 `--index N`）。`--job-id` 可省略，省略时由本轮待投队列第 N 条回填并在落盘前打印回填来源；决策 jobId 与队列第 N 条不一致或队列取不到第 N 条时拒绝落盘 |
 | evolve | `serial_loop.py --step evolve` | 评估结果，取下一个搜索关键词 |
 | navigate-search | `serial_loop.py --step navigate-search --keyword "词"` | 按关键词搜索导航 |
 | finish | `serial_loop.py --step finish` | 生成投递汇总 HTML（强制） |
@@ -55,8 +55,23 @@ python <SKILL_DIR>/scripts/env_check.py
 | probe | `serial_loop.py --step probe` | **只读**探测断点现场（不滚动/不刷新/不点击），判定页面处于新开未滚 / 滚到一半 / 已滚满可续投 / 换页换词作废 / 已滚过但本机没数据，并给出下一步命令 |
 | reset-failed | `serial_loop.py --step reset-failed [--include-terminal]` | 归档并清除失败记录（默认只清可重试失败），让这些岗位重新进候选；**先归档、归档写成功才动台账**，归档失败则一条不清并返回失败（重跑即可收敛）；成功记录不动 |
 | ack-risk | `serial_loop.py --step init --ack-risk` | 人工确认风控页/限流已解除，清除停机标记后重新 init |
+| orphan-scan | `serial_loop.py --step orphan-scan` | **只读**盘点「已批未投成功」的孤儿岗位（决策为 APPROVE，但投递状态为空 / `unknown` / `failed` / `comm_limit` / `profile_mismatch` / `selector_broken`；`skipped` 不算），逐条打印原索引、jobId、状态、决策时间，并标注是否还能在当前队列按 jobId 定位；同时给出当前队列条数、`queue_epoch` 与是否作废。**不写任何文件、不动台账** |
+| rebind | `serial_loop.py --step rebind --job-id <jobId>` | 按 jobId 在当前队列重新定位（也接受 `--index N` 反查 jobId），校验 jobId 一致后打印新的索引与可直接执行的补投三连（`read` → `write-decision --job-id` → `decide`）。定位不到时返回非 0：页面重置后旧索引必然错位，**不得按原索引硬投**，先 `--step next-batch` 把池子滚回原位再 rebind；岗位已不在页面任何位置时不要硬投，用 `--step orphan-scan` 记下后继续投别的岗位 |
 
-状态文件（位于 WORK_DIR）：`page_state.json`、`batch_state.json`、`surface_cache.json`、`page_window.json`（含 `queue_epoch` 队列代际）、`page_probe.json`（最近一次现场探测结果，由 probe / read / next-batch 写入）、`jd_to_read.json`、`current_jd.json`、`current_jd_<N>.json`、`decision.json`、`stream_progress.json`、`no_new_streak.json`（连续 2 批滚动无新增计数，换词即归零）、`daily_quota.json`（当天临时配额，次日失效）。
+**已批未投的孤儿岗位处理（26.12.21-a）**：投递结果为 `unknown` / `failed`，或页面重置导致队列作废时，该岗位不会从台账里消失，但它的 `decision_<N>.json` 原索引已经失真。恢复顺序固定为 `orphan-scan` 盘点 → `rebind --job-id` 定位新索引 → `read --index 新索引` → `write-decision --index 新索引 --job-id <同 jobId>` → `decide --index 新索引`。每一步都带 jobId 校验，任何一步报 jobId 与目标不符都立即停下重查，不允许跳步硬投。
+
+**岗位身份与阅读缓存的分工（26.12.21-b，26.12.21-d 收口）**：`jd_to_read.json`（本轮待投队列）是岗位身份的唯一权威——第 N 条是谁，只看队列第 N 条的 `jobId`。`current_jd_<N>.json` 是唯一的阅读缓存：保存本条 JD 正文与本条读取时刻，供判断与投前核对使用，**不参与身份判定**。26.12.21-d 起「最近一条」的全局快照已彻底移除，不再有任何三位一体的回退链。由此有三条操作后果：①APPROVE 的读取时刻只按本条 `current_jd_<N>.json` 取，本条缓存缺失即拒写，不再回退任何全局快照；②队列取不到第 N 条时写决策会直接拒写，此时不要改缓存去绕，先用 `--step build-queue` 或 `--step next-batch` 把队列摆正再写；③批量读与写判断必须交错进行，见下一条硬规矩。
+
+**批量读的硬规矩（26.12.21-d）**
+
+1. **一次最多 5 条**：`--indices` 超过 5 条直接拒绝执行，不读取任何一条、不做静默截断，并打印建议批次；要读更多就分多次调用。
+2. **读完一批立刻逐条写判断**：每批读完后马上 `--step write-decision --index N` 把本批每条写完，写完再读下一批。禁止「先读一大批再统一判断」。
+3. **记不清就回读原文**：写判断前若记不清某条的薪资区间、方向要求或排除项，必须回读该条落盘的 `current_jd_<N>.json` 原文（也可 `--step read --index N` 重读），禁止凭压缩后的会话记忆下判断——记忆里的条件一旦串条，决策就会批到别的岗位上。
+4. **没有全局快照可依赖**：`read` 不再产生也不再读取「最近一条」的全局快照，按序号取 `current_jd_<N>.json` 是唯一路径。
+
+
+
+状态文件（位于 WORK_DIR）：`page_state.json`、`batch_state.json`、`surface_cache.json`、`page_window.json`（含 `queue_epoch` 队列代际）、`page_probe.json`（最近一次现场探测结果，由 probe / read / next-batch 写入）、`jd_to_read.json`（岗位身份唯一权威）、`current_jd_<N>.json`（第 N 条 JD 的阅读缓存，含本条读取时刻；26.12.21-d 起不存在全局快照）、`decision.json`、`stream_progress.json`、`no_new_streak.json`（连续 2 批滚动无新增计数，换词即归零）、`daily_quota.json`（当天临时配额，次日失效）。
 
 授权状态目录默认 `~/.boss_zhipin_deliver/`（可用 `BOSS_LICENSE_DIR` 覆盖）：`license.json`、`plan.json`、`usage.json`、`sync.json`。
 
@@ -134,7 +149,7 @@ python <SKILL_DIR>/scripts/serial_loop.py --step build-queue
 python <SKILL_DIR>/scripts/serial_loop.py --step read --index N
 ```
 
-结果写入 `current_jd.json`。
+结果写入本条 `current_jd_<N>.json`（26.12.21-d 起不再产生全局快照）。
 
 read 阶段有两类**不读 JD 的自动跳过**（均直接写 `decision.json=REJECT`，索引占位保持不变）：
 
@@ -164,8 +179,10 @@ read 阶段有两类**不读 JD 的自动跳过**（均直接写 `decision.json=
 **3b-2. 写入方式**（优先 CLI，脚本原子覆写）
 
 ```
-python scripts/serial_loop.py --step write-decision --index N --decision APPROVE --reason "文旅项目运营，12-18K，杭州，方向匹配"
+python scripts/serial_loop.py --step write-decision --index N --decision APPROVE --reason "文旅项目运营，12-18K，杭州，方向匹配" --job-id jid_xxx
 ```
+
+`--job-id jid_xxx`（26.12.20-a 引入，26.12.21-b 收口）：显式声明本条目标岗位。省略时**只从本轮待投队列第 N 条回填**（26.12.21-b 起单一事实来源），并在落盘前打印回填来源；`current_jd_<N>.json` 只当阅读缓存，不再作为身份凭证（26.12.21-d 起全局快照已移除）。落盘前只做一件事：决策里的 jobId 与队列第 N 条比对，不一致或队列取不到第 N 条一律拒绝落盘，退出码 1，且不留半成品决策文件。缓存里写着什么 id 都不影响这条判定——缓存被改写、缓存与队列不同步都洗不白错配。
 
 `--index N`：决策按索引落盘到 `decisions/decision_<N>.json`（`decision.json` 仅保留兼容镜像），批量预写多条决策时**必须显式传 `--index`**，否则会互相覆盖；不传则回退进度文件当前索引。`decide` 按索引优先读对应文件；但该文件为空（`null` / `{}` 占位）或**缺 `jobId`** 时视为无效残留，自动退回主文件 `decision.json` 读取，不会因为空占位文件而误判「无决策」；决策里的 `jobId` 若与本条目标岗位不一致，直接拦截报错并以退出码 3 退出，不投递。槽位文件与主文件**都不存在**时同样按「无有效决策」处理：打印 `FAILED(no_decision)` 并以退出码 3 退出——这正好覆盖 `init` 把 `decision.json` 归档之后、`write-decision` 落盘之前误跑 `decide` 的状态，此时必须先 `read --index N` 再 `write-decision --index N`，不能把这条失败当成跑完。
 
