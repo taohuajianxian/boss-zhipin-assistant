@@ -2,11 +2,11 @@
 name: boss-zhipin-deliver
 slug: boss-zhipin-assistant
 displayName: BOSS直聘自动化投递
-version: "26.12.21-d"
+version: "26.12.22-b"
 description: BOSS直聘自动化投递技能。在已登录的 Chrome 上接管职位搜索与推荐页，按你填写的求职方向、城市、薪资下限与岗位画像逐条读取 JD 并做语义判断，符合的自动投递并跟踪结果，结束时生成 HTML 投递汇总。浏览器操作依赖 Kimi WebBridge（端口 10086），全程固定在本会话独立标签页（按标签页 ID 绑定、读 JD 与每次投递前校验落点、多余 BOSS 标签页自动清理），不抢占你正在看的页面。
 summary: BOSS直聘自动化投递：在你已登录的 Chrome 上按求职方向、城市、薪资下限与岗位画像逐条读取 JD 做语义判断，符合的自动投递并跟踪结果，结束时生成 HTML 投递汇总。全程固定独立标签页并校验落点，不抢占你正在看的页面。
 metadata:
-version: "26.12.21-d"
+version: "26.12.22-b"
 ---
 
 # BOSS直聘自动化投递 Skill
@@ -19,7 +19,7 @@ version: "26.12.21-d"
 - 逐条打开岗位读取 JD，按你设定的方向 / 薪资 / 排除规则判断投不投
 - 自动投递已沟通并跟踪结果，命中沟通上限时自动停批
 - 支持多求职方向同批覆盖，避免只跑单一方向
-- 结束时生成 `投递汇总.html`，含投递明细与统计
+- 每投完一份只刷新 `投递汇总.html`（内容即时更新，不打开页面）；一轮投递真正结束时（正常跑完达标 / 各类停机 / 手动 `--step finish`）用默认浏览器打开一次汇总页，同一轮只弹一次（打不开只告警，不影响投递）
 
 ## 环境要求
 
@@ -73,7 +73,7 @@ python scripts/serial_loop.py --step read --index N    # 读第 N 条 JD
 python scripts/serial_loop.py --step read --indices 1,3,5  # 一次读多条（最多 5 条）：分别落盘 current_jd_<N>.json，读完立刻逐条写判断
 python scripts/serial_loop.py --step decide --index N  # 投或不投
 python scripts/serial_loop.py --step evolve        # 换关键词继续
-python scripts/serial_loop.py --step finish        # 生成投递汇总.html
+python scripts/serial_loop.py --step finish        # 本轮收尾：生成并打开投递汇总.html（投满本轮份数后必须跑）
 python scripts/serial_loop.py --step reset-failed  # 清掉可重试失败，让这些岗位重新进候选
 python scripts/serial_loop.py --step orphan-scan   # 盘点「已批未投成功」的孤儿岗位并给出补投入口
 python scripts/serial_loop.py --step rebind --job-id <jobId>  # 按 jobId 在当前队列重新定位，用于补投
@@ -81,6 +81,17 @@ python scripts/serial_loop.py --step finalize --finalize-artifacts archive  # �
 ```
 
 查看进度：`python scripts/serial_loop.py --step status`
+
+### 投满本轮份数就收尾（26.12.22-b）
+
+`--step decide` 跑完一条只会给两种下一步提示：命中画像目标或今日配额时提示 `--step finish`，否则提示读下一条。**你口头说的「这轮投 M 份」代码并不知道**——它只认 `user_profile.json` 的 `daily_target` 和 `daily_quota.json` 里的临时配额。
+
+所以在你说定的份数投满那一刻，要自己收口：
+
+1. **立刻 `--step finish`**，不要再 `--step read` 下一条。停在「份数够了但没 finish」的状态时，汇总页不会弹出，本轮也就没有收尾记录。
+2. finish 之后本轮结束，汇总页在收尾那一刻打开一次（26.12.22-a 起的口径）。
+3. 收尾后想接着投，就重新 `--step init` 开新一轮，那一轮结束会再打开一次汇总页——这是新一轮，不是重复弹窗。反之，别在投递中途先跑一次 finish 再继续投，那等于人为把一轮切成两轮。
+4. 想让代码自己就认这个数字，用 `--step init --extra N` 把临时配额写进去，达标时 `decide` 会主动提示 finish。
 
 ### 命令行参数
 
@@ -269,7 +280,7 @@ python scripts/serial_loop.py --step reset-failed --include-skipped
 
 | # | 根因 | 修复 |
 |---|---|---|
-| 1 | 回填优先级错：缺 jobId 时先看全局 `current_jd.json`，从不看本条自己的序号快照 | 回填顺序改为 `current_jd_<N>.json` → 队列第 N 条 → 全局 `current_jd.json`（仅当该文件的 `index` 字段等于当前序号才采用，否则忽略）；26.12.21-d 起全局回退分支与文件本身一并删除，身份只认队列、读取时刻只认本条快照 |
+| 1 | 回填优先级错：缺 jobId 时先看全局 `current_jd.json`，从不看本条自己的序号快照 | 本版把回填改为「本条序号快照 → 队列第 N 条」两级；26.12.21-d 起全局 `current_jd.json` 的回退分支与文件本身一并删除，现行回填顺序只有两级：`current_jd_<N>.json` → 队列第 N 条，身份只认队列、读取时刻只认本条快照。**本行提到的「全局快照第三级」只是当时版次口径，现已不存在，不要按它操作** |
 | 2 | 只回填不校验：回填到什么就写什么 | 落盘前做一致校验：决策 jobId 与本条目标 jobId 都非空且不一致时**拒绝写入**，打印双方 jobId、队列指向与补救做法，退出码 1，且不留半成品决策文件 |
 | 3 | 宿主 AI 明知是哪个岗位也只能靠猜 | 新增 `--job-id`，显式传目标岗位标识即可跳过全部回填；显式值同样参与上面的一致性校验，冲突一样拒写 |
 
@@ -279,12 +290,39 @@ python scripts/serial_loop.py --step reset-failed --include-skipped
 python scripts/serial_loop.py --step write-decision --index 1 --decision APPROVE --reason "..." --job-id jid_xxx
 ```
 
-`--job-id` 可省略：省略时按上表顺序回填，并在落盘前打印回填来源（序号快照 / 队列 / 全局快照），便于当场核对；显式传入时不回填，只校验。
+`--job-id` 可省略：省略时按「本条序号快照 → 队列第 N 条」两级回填，并在落盘前打印回填来源（序号快照 / 队列），便于当场核对；全局 `current_jd.json` 已于 26.12.21-d 退场，不再是回填来源。显式传入时不回填，只校验。
 
 现场实测（临时工作目录，未动已生效目录）：批量读 1、3、5 后执行 `--index 1`，输出「已回填 jobId（来源 current_jd_1.json）: jid_1」并正确落盘；执行 `--index 2 --job-id jid_3`，退出码 `1`，提示「决策 jobId=jid_3 与第 2 条目标不一致（队列第 2 条指向 jid_2）」，`decision_2.json` 未生成。
 
 验证：源码树单进程串行全量 `794 passed`（collected 794，0 失败 / 0 错误 / 0 跳过，62.78s）。新增 14 条用例：批量读后按序号回填仍绑本条、逐条写入不串味、序号快照缺失时回落队列、全局快照仅序号一致才采用、显式 jobId 冲突拒写且不留文件、显式 jobId 匹配正常落盘、兼容镜像仍写、辅助函数边界。除 `scripts/serial_loop.py` 与本文档外无其他改动。
 
+
+### 自动跳过计入本轮已处理、份数收尾口径（26.12.22-b）
+
+**一、read 阶段自动跳过的条目，现在当场计入本轮已处理（问题 A，代码改动）。**
+
+现场表现：一轮 X 条处理下来，页面错位、重复投递、规则排除这三类在 `read` 阶段就自动跳过的岗位，`--step status` 的已处理数里没有它们，调用方只能事后逐条补跑 `--step decide` 才把账面补齐。
+
+根因：`step_read` 里那三条自动跳过分支只写了 `decision.json` 与 `current_jd_<N>.json` 占位快照，从不写 `serial_progress.processed` 与 `results`；`processed` 原先只在 `step_decide` 里写。
+
+本版做法：
+
+- 三条分支（`drift` 页面错位 / `dup` 重复投递 / `rule_skip` 规则排除）在写完占位快照后调用 `_record_auto_skip_in_progress()`，当场把该索引写进 `processed`，并在 `results` 追加一条 REJECT 记录：`deliver_status='skipped'`、`skip_kind='auto_skip'`、`auto_skip_kind` 标明具体分支、`reason` 写清跳过原因，岗位身份字段与正常决策记录一致。
+- 按索引去重：同一条重复调用不会双计；该索引已有结果记录时不覆盖、不追加。
+- 与停机补记分开：停机补记写的是停机码（如 `target_reached`），自动跳过统一写 `auto_skip`，两套口径互不干扰，`reset-failed` 那类清理不会一边清得掉一边清不掉。
+- 决策文件处理：记账后清掉 `decision.json` 兼容镜像（避免下一条 `decide` 在自己槽位缺失时把上一条的 REJECT 当成自己的决策），保留 `decisions/decision_<N>.json` 索引槽位，批量预写的其它槽位一条不动。
+- 幂等短路：对已自动记账的索引再跑 `--step decide`，只打印「已在 read 阶段按规则自动跳过并计入已处理」加跳过原因，然后提示下一条，不重复记账、不投递、不改进度、不打 `no_decision` 失败标记。人工决策的条目完全不受影响。
+- 下一步提示：三条分支不再提示「对同一条跑 decide」（那条已经处理完了），直接给下一条待读索引，没有下一条就提示 `--step finish`。规则排除的岗位本身也算作待读，避免被跳过后漏记账。
+
+**二、投满你指定的份数要自己收尾（问题 E，仅文档）。** 见前文「投满本轮份数就收尾」一节：代码只认画像目标与临时配额，口头份数需要你在投满时立刻 `--step finish`。代码未改。
+
+**三、历史章节的旧回填口径已清理（问题 C，仅文档）。** 26.12.20-a 那节的表格与 `--job-id` 说明里还留着「全局快照第三级」的回填说法，与 26.12.21-d 已彻底移除全局快照的事实冲突。已改成现行的两级回填：本条序号快照 → 队列第 N 条，并注明旧口径不再适用。
+
+**四、轮次键一轮内不变（问题 D，注明，不改代码）。** 见「轮次级幂等」下的补注：`round_key` 是判重前提，不能随刷新改。
+
+**五、问题 B 与历史 Bug1-5 不动。** 均已在前序版次修复并验证，本轮无新增线索，不改代码、不改测试。
+
+验证：源码树与打包后干净解压目录各跑单进程串行全量，均为 `922 passed, 3 skipped`（collected 925，0 失败 / 0 错误 / 0 异常退出）。新增 `tests/test_261222b_auto_skip_counted.py` 11 条。
 
 ### 全局快照退场与批量读上限（26.12.21-d）
 
@@ -363,6 +401,8 @@ python scripts/serial_loop.py --step write-decision --index 1 --decision APPROVE
 | 26.12.21-b | 811 | 808 | 0 / 3 | +6：岗位身份单一事实来源重构（`tests/test_261220a_write_decision_jobid_binding.py` 由 14 条改写为 20 条）：队列缺失拒写 2 条 / 队列第 N 条与决策不一致拒写 2 条 / 缓存被篡改或缺失不影响身份 3 条 / 批量读后读取时刻取本条 3 条 / 解析函数只认队列与纯函数边界 10 条。另 `tests/test_audit_traceability.py` 2 条改成显式 `--index` 按队列取身份。collected 805 → 811；3 条 skipped 同前（离线口径 `808 passed, 3 skipped`，daemon 在线时同值） |
 | 26.12.21-c | 836 | 833 | 0 / 3 | +25：用户反馈核查报告确认的四项真实问题修复（`tests/test_261221c_fatal_dialog_budget_doc.py`）。**Bug4 每日 150 上限弹窗漏检**（原判 unknown、本该停机却继续跑）：探针由「正文与弹窗混排后整体截断 3000 字」改为返回 `{dialogs, body}`、由 Python 侧「弹窗优先占 1500 字、正文只吃剩余预算」拼装，选择器补入 `.zp-start-chat-block-dialog` 与 `[class*="chat-block-dialog"]`，探针命中的若是上限文案则不再被画像不适配分支吞成 skip —— 覆盖 17 条（探针结构 2 / 文本拼装 7 / 判定分流 8）；**死常量** `APPROVE_BURST_LIMIT = 6` 删除（全仓无引用，仅留说明注释）2 条；**`next-batch` 续期提示**补「预算自动 +50 续期、封顶 600、`pool_incomplete` 与 `scroll_budget_exhausted` 分流」，上限由常量算出 3 条；**`SKILL.md` 预算口径**统一为 450 并写明 +50 续期/封顶 600，与代码一致性守卫 3 条。collected 811 → 836；3 条 skipped 同前。**审包整改（同日回改，版本号仍为 26.12.21-c）**：①死常量的删除说明注释原被出包脚本的注释剥离流程整段剥掉（`tools/comment_stripper.py` 未设白名单），已加 `# @keep` 保留机制并在残留自检中放行，重打后包内仍带这四行注释；②`references/execution-manual.md` 头部生成式内容标注块，以及 `SKILL.md`、该手册尾部的 AI 生成字样已清除；③`scripts/serial_loop.py` 换行由 CRLF 统一回 LF（仅换行，代码未改）。整改后在干净解压的 tests 物料包内原样复跑单进程串行全量：`833 passed, 3 skipped`，0 failed / 0 errors（单次约 2 分钟） |
 | 26.12.21-d | 852 | 849 | 0 / 3 | +15：全局快照退场与批量读上限（`tests/test_261221d_global_jd_removed_batch_cap.py`）：源码中全局快照引用只剩变更说明、模块无 `CURRENT_JD` 符号 3 条 / 只留旧全局快照时 APPROVE 拒写 2 条 / 读取时刻只取本条 `current_jd_<N>.json` 1 条 / 超过 5 条拒绝执行且一条不读 2 条 / 刚好 5 条照常执行且不落全局快照、缺快照中止后续读取、队列身份不符中止、上限文案取常量 4 条 / 文档硬规矩与旧口径清理 3 条 |
+| 26.12.22-a | 914 | 911 | 0 / 3 | +62：汇总页「逐条只重建、每轮结束只打开一次」+ 轮次键微秒级时间戳叠随机后缀、`--step init` 无条件清占位文件 + fatal 检测有条件重试。`tests/test_261222a_auto_open_summary.py` 由 25 条改写为 43 条（逐条 `decide` 刷新必须是 `open_after=False` 且函数体内无任何打开调用 / `refresh_summary_and_open` 默认不打开 / 逐条阶段不得占用轮次打开权 / 轮次结束打开且仅一次 / 同一轮多结束路径接连触发与重复 `step_finish` 只弹一次 / 轮次占位文件 `O_EXCL` 只抢到一次 / 状态文件损坏按新轮处理 / `--step init` 与「结束后继续投递」才允许再打开 / 时钟钉死时轮次键仍两两不同 / 同毫秒连续重置键不重复 / 撞键场景重置仍清旧占位文件并照样打开 / 清理只认 `summary_open_*.flag`、同名目录与其它文件不动 / 连续六轮 init + finish 每轮各打开一次 / `BOSS_NO_AUTO_OPEN=1` 全程不启动程序也不占打开权 / 启动器抛错、缺程序、非零返回码、超时均只告警 / 打开异常不改 `step_finish` 返回值与退出码 / 必须先写盘再打开）；`tests/test_261222a_fatal_retry.py` 19 条与上一版一致（首次命中不重试 / 干净页面零等待且不触达 `time.sleep` / 调用方线索与关键词与弹窗节点分别触发重探 / 重探命中即返回 / 次数与累计 3 秒封顶 / 预算为 0 时不等待 / 信号消失提前收手 / `_fatal_scan` 单次无等待 / 探针 dialog 解析 / 疑似理由集合 / 重试参数默认值兼容）。collected 852 → 914；3 条 skipped 与 21-d 同源 |
+| 26.12.22-b | 925 | 922 | 0 / 3 | +11：read 阶段自动跳过当场计入本轮已处理（`tests/test_261222b_auto_skip_counted.py`）：写 `processed` 与单条 REJECT 结果且身份字段齐全 / 重复调用不双计 / `skip_kind` 与停机补记停机码分开 / 已有结果记录不被覆盖 / 记账后清决策镜像但保留索引槽位 / 其它预写决策不受影响 / 自动跳过条目重复 `decide` 只短路不记账也不打 `no_decision` / 人工决策条目不短路 / 短路判据排在页签校验之前 / 三条分支都记账并给出下一条提示且正常读取路径的 decide 提示保留 / 规则排除岗位本身仍算待读。文档侧同步清理 26.12.20-a 残留的「全局快照第三级」回填口径，新增「投满本轮份数就收尾」与「轮次键一轮内不改」两条口径。collected 914 → 925；3 条 skipped 与 22-a 同源 |
 
 26.12.15-a/b 的数字均为**单个 pytest 进程串行跑完**的结果（`python -m pytest tests -q`，约 4.5 分钟）。跑之前请注意三件事，否则结论不可信：
 
@@ -711,9 +751,34 @@ SKILL.md「决策方式」同步补了 APPROVE 的 3 条硬线（级别不越级
 | 关键词产出比低 | 一页 15 条里多为销售/招商/兼职，投几轮才发现词不值钱 | `build-queue` 后立即算「可投 X/总数」并落 `page_state.keyword_yield`；零可投直接提示换词，`evolve` 选词时跳过零产出词并按历史产出比排序 |
 | `next-batch` 与 `evolve` 互锁 | 页面已挖尽但未报穷尽，两命令来回提示空转 | 连续 2 批滚动无新增即记 `no_new_streak.json`；但单项仍受 450 池容量门禁约束，池满才放行 `evolve` |
 | `read` 逐条覆盖 | 只写单个 `current_jd.json`，下一条覆盖上一条，调用次数翻倍 | `--indices 1,3,5` 批量读，逐条落 `current_jd_<N>.json`；投递前核对时优先认该文件，不会错配 |
-| 汇总页反复重写 | 每投一份都重写 `投递汇总.html` | 自动重建加 600 秒节流，最终版由 `--step finish` 出；`BOSS_FORCE_SUMMARY=1` 可强制刷新 |
+| 汇总页反复重写 | 每投一份都重写 `投递汇总.html` | 逐条只重建文件、不打开页面；一轮投递结束（达标 / 停机 / 手动 `--step finish`）才打开一次，同一轮只弹一次 |
 
 临时加量不再改 `user_profile.json`：`--step init --extra N` 把当天配额写进 `daily_quota.json`，`status` 会标出「临时配额 +N（基础 X）」与清除命令；`status` 的今日数一律取统一台账（与 `投递汇总.html` 同源），不再与授权侧计数混淆。
+
+### 汇总页重建与「每轮结束打开一次」（26.12.22-a）
+
+26.12.21-d 及更早版本没有任何自动打开逻辑，汇总页只在 `--step finish` 时由 `build_report` 生成、需要自己去看。26.12.22-a 起改为**一轮投递结束打开一次**：
+
+- **逐条阶段只重建、不打开**：`step_decide` 处理完一条、落好 `processed` / `results` 之后重建 `_work/投递汇总.html`（批准 / 拒绝 / unknown / 跳过四条路径都重建），但**不打开页面**，也不占用本轮打开权；一轮几十份就只是文件更新几十次，不会反复抢焦点。
+- **一轮结束打开一次**：正常跑完达标、各停机分支（风控 / 登录失效 / 每日上限 / 沟通上限 / 选择器异常 / 连续 unknown）、用户手动 `--step finish`，统一由 `step_finish(open_after=True)` 在汇总页落盘后用默认浏览器打开一次。
+- **轮次级幂等**：同一轮内多条结束路径接连触发（达标分支 + 随后手动 `--step finish`、停机分支 + 退出兜底）只打开一次。实现在 `_work/summary_open_state.json` 记轮次键与「本轮已打开」，并用 `_work/summary_open_<轮次>.flag` 以 `O_EXCL` 原子抢占打开权；抢不到或状态显示已打开就只打印「本轮只弹一次」并跳过。
+- **轮次键一轮内不改（26.12.22-b 注明，非缺陷）**：`round_key` 只在 `--step init` 时生成一次，`open_summary_once` 只更新 `opened` / `opened_at`，不回写 `round_key`——这正是上面「本轮只弹一次」的判重前提。若在刷新汇总页时顺手把 `round_key` 一起改掉，判重键每刷新一次就变一次，同一轮会被当成新轮反复弹窗。看到轮次键没变属于预期行为，不要当成漏更新去「修」。
+- **新一轮可再打开一次**：`--step init` 会重置轮次标记；另外「本轮已结束、之后又继续投递」再结束时会记作新一轮，同样打开一次。
+- **轮次键必不撞键**：轮次键为「微秒级时间戳 + `os.urandom` 随机后缀」，同一毫秒内连续重置也不会重复；`--step init` 重置时另行**无条件清理** `_work/summary_open_*.flag`（只认该文件名模式，不动其它文件与目录），不再以「新旧键不同」作为清理前提。早期实现用「秒级时间戳 + pid + 毫秒余数」，同毫秒重置会撞出相同键、旧占位文件挡住新一轮导致不弹，本版已修。
+- **顺序保证**：先 `build_report` 写盘，再确认文件存在且非空（最多等 1 秒），最后才打开；重建返回空、抛异常或文件没落盘都不会触发打开。
+- **失败降级**：打不开（无默认浏览器、找不到打开程序 `xdg-open`、启动器非零返回码、启动器抛错）只打印 `[汇总] ⚠ 汇总页未自动打开: 原因（不影响投递结果）`，`decide` / `finish` 返回值、投递结果与退出码均不变；启动器 15 秒不退出即放弃等待并结束它（`OPEN_SUMMARY_TIMEOUT`），不阻塞后续投递。
+- **可关**：`BOSS_NO_AUTO_OPEN=1` 只关自动打开（连启动器都不会调用，也不占用本轮打开权），汇总页照常重建。
+- 单独跑 `scripts/report_builder.py` 依旧只写文件、不弹窗。26.12.04 记录的「600 秒节流」在当前实现里已不存在，逐条阶段每完成一条即重建一次；单次重建实测约 0.7 秒、页面约 300KB，20 条约多花 15 秒，但不再有任何浏览器弹窗。
+
+### fatal 检测有条件重试（26.12.22-a）
+
+每日上限 / 登录失效 / 风控这三类停机判定原本只探一次，弹窗文案渲染慢半拍就会漏判成 `unknown` 继续空跑。现在改为**有条件重试**：
+
+- **重试条件**（满足任一即可，全部不满足则一次都不重试）：当次投递结果大概率 `unknown`（调用方传入 `state_uncertain` 线索）、复采后结果仍然不明、探针抓到可见 dialog 节点、正文含上限类关键词（「上限」「明天再来」「操作频繁」「人机验证」「请重新登录」等，`_FATAL_SUSPECT_KEYWORDS`）、画像弹窗在场。
+- **正常路径零额外等待**：页面干净、无弹窗节点、无关键词、无调用方线索时，首次扫描完立即返回，不调用任何 `sleep`，投递节奏与 26.12.21-d 完全一致。禁止无条件固定等待。
+- **重试上限**：单次等待 `_FATAL_RETRY_WAIT = 1.5` 秒，最多再重试 `_FATAL_RETRY_MAX = 2` 次，累计等待不超过 `_FATAL_RETRY_BUDGET = 3.0` 秒；命中任一 fatal 状态立即返回（detail 标注「第 N 次重探命中」），不再继续用完剩余次数。
+- **信号消失即收手**：重探后页面变干净、弹窗消失，`_fatal_suspect_reasons` 变空就结束，不把次数用满。
+- **判定口径不变**：单次扫描逻辑收进 `_fatal_scan(page_text, current_url, signals=None)`，优先级仍是风控 URL → 登录 URL → 风控正文 → 画像弹窗 → 画像不适配 → 沟通上限数字 → FATAL / COMM / LOGIN / SKIP 模式；重试只是把同一判定重跑，不新增状态。
 
 ### 队列与页面自动对齐（26.12.02-b）
 

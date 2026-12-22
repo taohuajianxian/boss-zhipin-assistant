@@ -60,6 +60,8 @@ import time
 import argparse
 import atexit
 
+import subprocess
+
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL_DIR)
 
@@ -1270,6 +1272,9 @@ def step_init(city_code=_PROFILE_CITY):
 
     _safe_clear(SERIAL_PROGRESS)
     _safe_clear(JD_TO_READ)
+
+
+    reset_summary_open_state()
 
 
     print("[初始化] 导航到推荐页...")
@@ -3180,6 +3185,129 @@ def _write_auto_skip_current_jd(index, job, kind, reason):
         return False
 
 
+AUTO_SKIP_SKIP_KIND = 'auto_skip'
+
+
+def _consume_auto_skip_decision(index):
+
+
+
+
+
+
+
+
+
+
+    try:
+        if os.path.exists(DECISION_FILE):
+            _safe_clear(DECISION_FILE)
+    except Exception:
+        pass
+
+
+def _record_auto_skip_in_progress(index, job, kind, reason):
+
+
+
+
+
+
+
+
+
+
+
+    job = job if isinstance(job, dict) else {}
+    _now = time.strftime('%Y-%m-%d %H:%M:%S')
+    _idx_int = _as_int_or_none(index)
+    try:
+        progress = load_serial_progress()
+    except Exception as _e:
+        print(f"[串行] ⚠ 自动跳过记账失败（进度读取异常）: {_e}")
+        return False
+    try:
+        _results = progress.get('results')
+        if not isinstance(_results, list):
+            _results = []
+            progress['results'] = _results
+        _exists = False
+        for _r in _results:
+            if isinstance(_r, dict) and _as_int_or_none(_r.get('index')) == _idx_int:
+                _exists = True
+                break
+        if not _exists:
+            _results.append({
+                'index': index,
+                'jobId': str(job.get('jobId') or ''),
+                'title': job.get('title', ''),
+                'company': (job.get('company') or '').strip(),
+                'salary': (job.get('salary') or '').strip(),
+                'industry': (job.get('industry') or '').strip(),
+                'decision': 'REJECT',
+                'reason': str(reason or ''),
+                'page_order': job.get('page_order', '?'),
+                'deliver_status': 'skipped',
+                'skip_kind': AUTO_SKIP_SKIP_KIND,
+                'auto_skip_kind': str(kind or ''),
+                'skipped_at': _now,
+            })
+        _processed = progress.get('processed')
+        if not isinstance(_processed, list):
+            _processed = []
+            progress['processed'] = _processed
+        _have = set()
+        for _x in _processed:
+            _v = _as_int_or_none(_x)
+            if _v is not None:
+                _have.add(_v)
+        if _idx_int is not None and _idx_int not in _have:
+            _processed.append(_idx_int)
+        progress['current_index'] = index
+        try:
+            progress['total'] = len(load_jobs() or [])
+        except Exception:
+            progress.setdefault('total', 0)
+        save_serial_progress(progress)
+        _consume_auto_skip_decision(index)
+        return True
+    except Exception as _e:
+        print(f"[串行] ⚠ 自动跳过记账失败: {_e}")
+        return False
+
+
+def _next_unprocessed_index(jobs, processed):
+
+
+
+
+
+    _jobs = jobs or []
+    _done = set()
+    for _x in (processed or []):
+        _v = _as_int_or_none(_x)
+        if _v is not None:
+            _done.add(_v)
+    for _i in range(1, len(_jobs) + 1):
+        if _i in _done:
+            continue
+        return _i
+    return None
+
+
+def _print_auto_skip_next(index, jobs):
+
+    try:
+        _processed = load_serial_progress().get('processed') or []
+    except Exception:
+        _processed = []
+    _nxt = _next_unprocessed_index(jobs, _processed)
+    if _nxt:
+        print(f"★ 下一步: python serial_loop.py --step read --index {_nxt}")
+    else:
+        print("★ 本批已无待处理条目，下一步: python serial_loop.py --step finish")
+
+
 def step_read(index):
 
 
@@ -3245,6 +3373,8 @@ def step_read(index):
               "★ 本条未生成 decision 文件（缺 jobId），跳过已记入 serial_progress.json")
         _write_auto_skip_current_jd(index, job, "drift",
                                     "岗位已不在当前页面（漂移失联），跳过不猜测")
+        _record_auto_skip_in_progress(index, job, "drift",
+                                      "岗位已不在当前页面（漂移失联），跳过不猜测")
 
 
         try:
@@ -3257,7 +3387,7 @@ def step_read(index):
         if _streak >= 3:
             print(f"[对齐] ⚠ 已连续 {_streak} 条失联，当前页面与队列已整体错位")
             print("[对齐] ★ 处置: 重新执行 python serial_loop.py --step next-batch && --step build-queue 重建队列")
-        print(f"★ 下一步: python serial_loop.py --step decide --index {index}")
+        _print_auto_skip_next(index, jobs)
         return True
     jid = job.get('jobId', '')
     title = job.get('title', '')
@@ -3280,7 +3410,9 @@ def step_read(index):
               "★ 本条未生成 decision 文件（缺 jobId），跳过已记入 serial_progress.json")
         _write_auto_skip_current_jd(index, job, "dup",
                                     "重复投递拦截: 该 jobId 已在累计台账中投递成功")
-        print(f"★ 下一步: python serial_loop.py --step decide --index {index}")
+        _record_auto_skip_in_progress(index, job, "dup",
+                                      "重复投递拦截: 该 jobId 已在累计台账中投递成功")
+        _print_auto_skip_next(index, jobs)
         return True
 
 
@@ -3299,7 +3431,8 @@ def step_read(index):
         print(f"★ 已自动写入 decision.json = REJECT" if _ok else
               "★ 本条未生成 decision 文件（缺 jobId），跳过已记入 serial_progress.json")
         _write_auto_skip_current_jd(index, job, "rule_skip", f"规则排除: {_why}")
-        print(f"★ 下一步: python serial_loop.py --step decide --index {index}")
+        _record_auto_skip_in_progress(index, job, "rule_skip", f"规则排除: {_why}")
+        _print_auto_skip_next(index, jobs)
         return True
 
     print(f"[串行] 读取JD: {title} | {salary} | {company}")
@@ -4034,6 +4167,27 @@ def step_decide(index):
 
 
 
+    _auto_done = None
+    try:
+        for _r in (load_serial_progress().get('results') or []):
+            if (isinstance(_r, dict)
+                    and _as_int_or_none(_r.get('index')) == _as_int_or_none(index)
+                    and _r.get('skip_kind') == AUTO_SKIP_SKIP_KIND):
+                _auto_done = _r
+                break
+    except Exception:
+        _auto_done = None
+    if _auto_done is not None:
+        print(f"[串行] · 第{index}条在 read 阶段已按规则层自动跳过并计入本轮已处理"
+              f"（{_auto_done.get('auto_skip_kind') or 'skip'}），本次不重复处理")
+        print(f"[串行] · 跳过原因: {_auto_done.get('reason') or ''}")
+        print("★ 下一步: 读取下一条（--step read --index N），或本批读完后 --step finish 出汇总")
+        return True
+
+
+
+
+
     _tab_ok, _tab_reason = ensure_target_tab_or_halt()
     if not _tab_ok:
         print(f"[串行] ⚠ tab 一致性校验失败, 原因码: {_tab_reason}")
@@ -4409,7 +4563,7 @@ def step_decide(index):
             print(f"[串行] ★★★ 命中 {status}，立即停机（不做清障复投，不自动重试）★★★")
             _halt(_code, detail, progress)
             print(f"[串行] ★ 自动生成投递汇总...")
-            step_finish()
+            step_finish(open_after=True)
             return True
 
 
@@ -4470,7 +4624,7 @@ def step_decide(index):
             _halt('daily_limit', detail, progress)
 
             print(f"[串行] ★ 自动生成投递汇总...")
-            step_finish()
+            step_finish(open_after=True)
             return True
 
 
@@ -4497,7 +4651,7 @@ def step_decide(index):
                 print(f"[串行] ★★★ 连续 {MAX_CONSECUTIVE_COMM} 次 comm_limit，判定遮罩残留或真封顶，"
                       f"停止流水线；请人工确认页面状态后再 init ★★★")
                 print(f"[串行] ★ 自动生成投递汇总...")
-                step_finish()
+                step_finish(open_after=True)
                 return True
             save_serial_progress(progress)
 
@@ -4514,7 +4668,7 @@ def step_decide(index):
                       f"连续{MAX_CONSECUTIVE_SELECTOR}次找不到沟通按钮/职位卡片，疑似BOSS改版",
                       progress)
                 print(f"[串行] ★ 自动生成投递汇总...")
-                step_finish()
+                step_finish(open_after=True)
                 return True
             save_serial_progress(progress)
             return True
@@ -4535,7 +4689,7 @@ def step_decide(index):
                 _halt('consecutive_unknown',
                       f"连续{MAX_CONSECUTIVE_UNKNOWN}次投递结果unknown，疑似每日上限", progress)
                 print(f"[串行] ★ 自动生成投递汇总...")
-                step_finish()
+                step_finish(open_after=True)
                 return True
         else:
 
@@ -4568,7 +4722,7 @@ def step_decide(index):
                 _clear_decision_file()
 
             print(f"[串行] ★ 自动生成投递汇总...")
-            step_finish()
+            step_finish(open_after=True)
             return True
 
     elif decision == 'REJECT':
@@ -4590,6 +4744,11 @@ def step_decide(index):
     _clear_decision_file(index)
 
     print(f"[串行] ✓ 第{index}条处理完成")
+
+
+
+
+    refresh_summary_and_open(open_after=False)
 
 
 
@@ -4820,7 +4979,300 @@ def _restore_target_page(attempts=3):
     return False
 
 
-def step_finish():
+
+
+
+
+
+
+
+
+
+SUMMARY_HTML_NAME = "投递汇总.html"
+OPEN_SUMMARY_TIMEOUT = 15.0
+SUMMARY_OPEN_STATE_NAME = "summary_open_state.json"
+
+
+def summary_report_path():
+
+    return os.path.join(WORK_DIR, SUMMARY_HTML_NAME)
+
+
+def summary_open_state_path():
+
+    return os.path.join(WORK_DIR, SUMMARY_OPEN_STATE_NAME)
+
+
+def summary_open_flag_path(round_key):
+
+    return os.path.join(WORK_DIR, "summary_open_%s.flag" % round_key)
+
+
+def _new_round_key():
+
+
+
+
+
+
+    now = time.time()
+    return "%s-%06d-%s" % (time.strftime("%Y%m%d%H%M%S", time.localtime(now)),
+                           int(now * 1000000) % 1000000, os.urandom(6).hex())
+
+
+def _clear_summary_open_flags():
+
+
+
+
+
+    prefix, suffix = "summary_open_", ".flag"
+    try:
+        names = os.listdir(WORK_DIR)
+    except Exception:
+        return 0
+    removed = 0
+    for name in names:
+        if not (name.startswith(prefix) and name.endswith(suffix)):
+            continue
+        path = os.path.join(WORK_DIR, name)
+        if not os.path.isfile(path):
+            continue
+        try:
+            os.remove(path)
+            removed += 1
+        except Exception:
+            pass
+    return removed
+
+
+def load_summary_open_state():
+
+    data = atomic_load_json(summary_open_state_path(), default=None,
+                            label="summary_open_state")
+    return data if isinstance(data, dict) else {}
+
+
+def _save_summary_open_state(state):
+
+    try:
+        atomic_dump_json(summary_open_state_path(), state, indent=2)
+        return True
+    except Exception as e:
+        print(f"[汇总] ⚠ 轮次状态写入失败: {e}（不影响投递结果）")
+        return False
+
+
+def reset_summary_open_state():
+
+
+
+
+
+
+
+    key = _new_round_key()
+    _save_summary_open_state({"round_key": key, "opened": False, "opened_at": "",
+                              "opened_ok": None, "opened_detail": ""})
+    _clear_summary_open_flags()
+    return key
+
+
+def current_round_key():
+
+    state = load_summary_open_state()
+    key = str(state.get("round_key") or "").strip()
+    if key:
+        return key
+    return reset_summary_open_state()
+
+
+def summary_opened_in_round(round_key=None):
+
+    key = round_key or current_round_key()
+    state = load_summary_open_state()
+    if str(state.get("round_key") or "").strip() != key:
+        return False
+    return bool(state.get("opened"))
+
+
+def _claim_summary_open(round_key):
+
+    try:
+        fd = os.open(summary_open_flag_path(round_key),
+                     os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except FileExistsError:
+        return False
+    except Exception as e:
+
+        print(f"[汇总] ⚠ 轮次占位文件不可写: {e}（改用状态文件判重）")
+        return True
+    try:
+        os.write(fd, ("%s\n" % time.strftime("%Y-%m-%d %H:%M:%S")).encode("utf-8"))
+    except Exception:
+        pass
+    finally:
+        try:
+            os.close(fd)
+        except Exception:
+            pass
+    return True
+
+
+def _open_summary_command(path, os_name=None):
+
+    os_name = os.name if os_name is None else os_name
+    if os_name == 'nt':
+
+        return ['cmd', '/c', 'start', '', path]
+    if sys.platform == 'darwin':
+        return ['open', path]
+    return ['xdg-open', path]
+
+
+def open_summary_html(path=None, timeout=None, popen=None):
+
+
+
+
+
+    path = path or summary_report_path()
+    try:
+        timeout = OPEN_SUMMARY_TIMEOUT if timeout is None else float(timeout)
+    except Exception:
+        timeout = OPEN_SUMMARY_TIMEOUT
+    if os.getenv('BOSS_NO_AUTO_OPEN') == '1':
+        return False, '自动打开已关闭（BOSS_NO_AUTO_OPEN=1）'
+    if not path or not os.path.exists(path):
+        return False, f'汇总页不存在: {path}'
+    launcher = popen or subprocess.Popen
+    cmd = _open_summary_command(path)
+    try:
+        proc = launcher(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except FileNotFoundError:
+        return False, '未找到可用的默认打开程序'
+    except Exception as e:
+        return False, f'启动默认程序失败: {e}'
+    try:
+        proc.wait(timeout=timeout)
+        rc = getattr(proc, 'returncode', 0)
+        if rc not in (0, None):
+            return False, f'默认程序返回码 {rc}'
+        return True, '已用系统默认程序打开'
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        return False, f'打开超时（>{timeout:g}s），已放弃等待，不影响投递'
+    except Exception as e:
+        return False, f'打开异常: {e}'
+
+
+def open_summary_once(path=None, timeout=None, popen=None):
+
+
+
+
+
+    if os.getenv('BOSS_NO_AUTO_OPEN') == '1':
+        return False, '自动打开已关闭（BOSS_NO_AUTO_OPEN=1）'
+    try:
+        key = current_round_key()
+    except Exception as e:
+        print(f"[汇总] ⚠ 轮次状态不可用: {e}（不影响投递结果）")
+        return False, f'轮次状态不可用: {e}'
+    if summary_opened_in_round(key):
+        return False, '本轮已打开过汇总页，跳过重复打开'
+    if not _claim_summary_open(key):
+        return False, '本轮已由其它结束路径打开过，跳过重复打开'
+    ok, detail = open_summary_html(path=path, timeout=timeout, popen=popen)
+    state = load_summary_open_state()
+    if str(state.get("round_key") or "").strip() == key:
+        state["opened"] = True
+        state["opened_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        state["opened_ok"] = bool(ok)
+        state["opened_detail"] = str(detail or "")
+        _save_summary_open_state(state)
+    return ok, detail
+
+
+def _reopen_round_after_finish():
+
+
+
+
+
+    try:
+        if summary_opened_in_round():
+            reset_summary_open_state()
+    except Exception:
+        pass
+
+
+def _open_summary_after_write(path=None, timeout=None):
+
+    try:
+        ok, detail = open_summary_once(path=path, timeout=timeout)
+    except Exception as e:
+        print(f"[汇总] ⚠ 打开汇总页异常: {e}（不影响投递结果）")
+        return False
+    if ok:
+        print(f"[汇总] ★ 已用默认浏览器打开投递汇总页（本轮仅此一次）")
+    elif '跳过重复打开' in str(detail):
+        print(f"[汇总] · {detail}（本轮只弹一次）")
+    else:
+        print(f"[汇总] ⚠ 汇总页未自动打开: {detail}（不影响投递结果）")
+    return ok
+
+
+def _wait_summary_written(path, timeout=1.0):
+
+    deadline = time.time() + max(0.0, float(timeout))
+    while True:
+        try:
+            if os.path.exists(path) and os.path.getsize(path) > 0:
+                return True
+        except Exception:
+            pass
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+def refresh_summary_and_open(open_after=False, timeout=None, verbose=True):
+
+
+
+
+
+
+    path = summary_report_path()
+    if not open_after:
+
+        _reopen_round_after_finish()
+    try:
+        snap = ent.status_snapshot()
+        result = build_report(progress_file=PROGRESS_FILE, output_path=path,
+                              entitlement_info=snap)
+    except Exception as e:
+        print(f"[汇总] ⚠ 重建失败: {e}（不影响投递结果）")
+        return False
+    if not result:
+        print(f"[汇总] ⚠ 重建未产出汇总页（不影响投递结果）")
+        return False
+    if verbose:
+        print(f"[汇总] ★ 已更新投递汇总: {path}")
+    if not open_after:
+        return True
+    if not _wait_summary_written(path):
+        print(f"[汇总] ⚠ 汇总页尚未落盘，跳过打开（不影响投递结果）")
+        return True
+    _open_summary_after_write(path, timeout=timeout)
+    return True
+
+
+def step_finish(open_after=True):
 
 
 
@@ -4844,6 +5296,12 @@ def step_finish():
     if result:
         _FINISH_DONE['v'] = True
         print(f"\n[完成] ★ 投递汇总已就绪（路径见上）")
+
+
+
+
+        if open_after and _wait_summary_written(output_path):
+            _open_summary_after_write(output_path)
         print(f"[完成] ★ 投递流程结束")
         print(f"[完成] 授权状态: {snap['title']}；{ent.activation_hint(snap)}")
         if snap["wechat_id"]:

@@ -521,6 +521,59 @@ _FATAL_PAGE_TEXT_LIMIT = 3000
 _FATAL_DIALOG_TEXT_LIMIT = 1500
 _FATAL_DIALOG_TEXT_MAX_LEN = 600
 
+
+
+
+
+
+_FATAL_RETRY_WAIT = 1.5
+_FATAL_RETRY_MAX = 2
+_FATAL_RETRY_BUDGET = 3.0
+
+_FATAL_SUSPECT_KEYWORDS = (
+    '已达上限', '上限', '明天再来', '休息一下', '操作频繁', '频繁操作',
+    '安全验证', '人机验证', '请重新登录', '登录已失效',
+)
+
+
+def _fatal_retry_sleep(seconds):
+
+    time.sleep(seconds)
+
+
+def _probe_has_dialog(raw):
+
+    text = (raw or '').lstrip()
+    if not text.startswith('{'):
+        return False
+    try:
+        obj = json.loads(text)
+    except (ValueError, TypeError):
+        return False
+    if not isinstance(obj, dict):
+        return False
+    return any(str(x or '').strip() for x in (obj.get('dialogs') or []))
+
+
+def _fatal_suspect_reasons(page_text, signals, hint=None):
+
+    reasons = [str(h) for h in (hint or ()) if h]
+    if signals.get('dialog'):
+        reasons.append('dialog')
+    if signals.get('chat_block'):
+        reasons.append('chat_block')
+    _text = page_text or ''
+    if any(k in _text for k in _FATAL_SUSPECT_KEYWORDS):
+        reasons.append('keyword')
+    return reasons
+
+
+def _fatal_probe():
+
+    raw = evaluate(_FATAL_TEXT_PROBE_JS) or ''
+    return _compose_fatal_text(raw), (evaluate('window.location.href') or ''), raw
+
+
 _FATAL_DIALOG_SELECTORS = (
     '.dialog-wrap, .dialog-container, .greet-pop, .layer-dialog, '
     '.modal, .toast, .message, .ant-message, .ant-modal, '
@@ -594,16 +647,13 @@ def _compose_fatal_text(raw):
     return "\n".join(x for x in (dialog_text, body_text) if x)
 
 
-def _check_fatal_patterns():
+def _fatal_scan(page_text, current_url, signals=None):
 
 
 
 
 
-    page_text = _compose_fatal_text(evaluate(_FATAL_TEXT_PROBE_JS) or "")
-
-    current_url = evaluate("window.location.href") or ""
-    _url_low = current_url.lower()
+    _url_low = (current_url or "").lower()
 
     if any(k in _url_low for k in ('captcha', 'verify', 'safe-check', 'security-check')):
         return 'risk_control', f"风控拦截(URL跳转验证页): {current_url[:80]}"
@@ -622,6 +672,8 @@ def _check_fatal_patterns():
 
 
     _block_present, _block_text = chat_block_state()
+    if signals is not None:
+        signals['chat_block'] = bool(_block_present)
     if _block_present and not _is_daily_limit_text(_block_text):
         return 'profile_mismatch', f"平台判定画像不适配(chat-block-dialog): {_block_text[:60]}"
     _mismatch = detect_profile_mismatch(page_text)
@@ -664,6 +716,53 @@ def _check_fatal_patterns():
         if pattern in page_text:
             return 'skip', f"跳过: {pattern}"
 
+    return None, ''
+
+
+def _check_fatal_patterns(retry_hint=None, probe=None, sleeper=None, max_retries=None):
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+    _probe = probe or _fatal_probe
+    _sleep = sleeper or _fatal_retry_sleep
+    _limit = _FATAL_RETRY_MAX if max_retries is None else max(0, int(max_retries))
+
+    page_text, current_url, raw = _probe()
+    signals = {'dialog': _probe_has_dialog(raw)}
+    status, detail = _fatal_scan(page_text, current_url, signals)
+    if status:
+        return status, detail
+    if not _fatal_suspect_reasons(page_text, signals, retry_hint):
+        return None, ''
+
+    waited = 0.0
+    for _round in range(1, _limit + 1):
+        _wait = min(_FATAL_RETRY_WAIT, _FATAL_RETRY_BUDGET - waited)
+        if _wait <= 0:
+            break
+        _sleep(_wait)
+        waited += _wait
+        page_text, current_url, raw = _probe()
+        signals = {'dialog': _probe_has_dialog(raw)}
+        status, detail = _fatal_scan(page_text, current_url, signals)
+        if status:
+            return status, f"{detail}（第{_round}次重探命中）"
+        if not _fatal_suspect_reasons(page_text, signals, retry_hint):
+            break
     return None, ''
 
 
@@ -918,7 +1017,10 @@ def deliver_inplace(job_id, job_info=None):
         time.sleep(1)
 
 
-    fatal_status, fatal_detail = _check_fatal_patterns()
+
+
+    _retry_hint = None if (sent_greeting or stayed_on_page) else ('state_uncertain',)
+    fatal_status, fatal_detail = _check_fatal_patterns(retry_hint=_retry_hint)
     if fatal_status:
         if fatal_status == 'profile_mismatch':
             _how = _close_profile_block()
@@ -949,7 +1051,8 @@ def deliver_inplace(job_id, job_info=None):
                 f"平台判定画像不适配(复采命中): {_pb_recheck_txt[:60]} [已关闭弹窗: {_how_r}]"
             )
 
-        _post_status, _post_detail = _check_fatal_patterns()
+
+        _post_status, _post_detail = _check_fatal_patterns(retry_hint=('evidence_missing',))
         if _post_status in ('risk_control', 'login_expired'):
             return _post_status, f"{_post_detail} [复采期间命中]"
         if _post_status == 'profile_mismatch':
